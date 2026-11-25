@@ -60,7 +60,7 @@ RELEASE_CNT = 10          # 이 횟수(주기) 동안 앞이 비어 있으면 �
 HIDDEN_GAP = 0.20         # LiDAR 점보다 이만큼 이상 뒤에 있는 지도 벽 = 가려진 벽 [m]
 WALL_MARGIN = 0.06        # 지도 벽 비용 계산 시 이만큼 멀게 봄 [m] (LiDAR 로 보이는 실제 벽이 우선)
 WALL_HARD = 0.08          # 지도 벽과 이보다 가까운 후보는 통과 불가 [m] (LiDAR 기준 CLEAR_HARD 보다 느슨: 지도 오차 대비)
-MAP_YAML = '/home/woojin/Downloads/LIMO_GAZEBO/ws_limo_humble/roboracer_map.yaml'   # global_path_generator 와 같은 지도
+MAP_YAML = '/home/agilex/Documents/limo_team/maps/roboracer_map.yaml'   # global_path_generator 와 같은 지도
 DEBUG_FILE = '/root/local_debug.npz'   # 막혔을 때 상황 저장 (원인 분석용)
 # ============================================
 

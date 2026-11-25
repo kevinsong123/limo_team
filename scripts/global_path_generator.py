@@ -26,7 +26,7 @@ from collections import deque
 import numpy as np
 
 # ================= 파라미터 =================
-MAP_YAML = '/home/woojin/Downloads/LIMO_GAZEBO/ws_limo_humble/roboracer_map.yaml'
+MAP_YAML = '/home/agilex/Documents/limo_team/maps/roboracer_map.yaml'
 START_X, START_Y, START_YAW = 0.0, 1.0, 0.0   # 예비 출발선 위치 (스폰 위치, 아래쪽 직선 구간, map 좌표)
 FRAME_ID = 'map'
 BASE_FRAME = 'base_link'
