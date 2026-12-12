@@ -2,7 +2,7 @@
 set -e
 
 if [[ $# -eq 0 ]]; then
-    echo "Usage: bash $0 /path/to/track.yaml [--preview] [--max-speed SPEED]" >&2
+    echo "Usage: bash $0 /path/to/track.yaml [--limo-twist] [--preview] [--rviz] [--max-speed SPEED]" >&2
     exit 2
 fi
 if [[ ! -r "$1" && "$1" != "--help" && "$1" != "-h" ]]; then
@@ -16,6 +16,7 @@ if [[ ! -r "$driver_setup" ]]; then
     echo "Missing LIMO driver setup: $driver_setup. Set LIMO_DRIVER_SETUP to its actual path." >&2
     exit 2
 fi
+export LIMO_DRIVER_SETUP="$driver_setup"
 
 source /opt/ros/humble/setup.bash
 source "$driver_setup"

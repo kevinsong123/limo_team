@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <package format="3">
   <name>limo_racing</name>
-  <version>0.16.0</version>
+  <version>0.16.1</version>
   <description>Consolidated Nav2 AMCL localization and map/LiDAR live-race stack.</description>
   <maintainer email="lcb@example.com">lcb</maintainer>
   <license>Apache-2.0</license>

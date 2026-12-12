@@ -5,6 +5,7 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
 from limo_racing.drive_profile import drive_profile
+from limo_racing.limo_driver_stop import require_stop_fix
 
 
 def race_nodes(context):
@@ -20,6 +21,11 @@ def race_nodes(context):
         enable_motion=argument('enable_motion') == 'true',
         max_speed=number('max_speed'), wheelbase=number('wheelbase'), max_steer=number('max_steer'))
     real = profile.ackermann
+    limo_twist = real and argument('limo_twist') == 'true'
+    twist_hardware = limo_twist and profile.enable_motion
+    if twist_hardware:
+        require_stop_fix()
+    drive_topic = '/cmd_vel' if limo_twist else '/limo/ack_cmd'
     require_amcl = real and argument('require_amcl') == 'true'
     reverse_speed = .12 if require_amcl else (0. if real else float(argument('reverse_speed')))
     clock = {'use_sim_time': not real}
@@ -39,6 +45,7 @@ def race_nodes(context):
                           'disable_wall_filter': require_amcl}]),
         Node(package='limo_racing', executable='live_cmd_guard', output='screen',
              parameters=[{**clock, **geometry, 'ackermann': real, 'enable_motion': profile.enable_motion,
+                          'limo_twist': limo_twist,
                           'max_speed': profile.max_speed,
                           'max_reverse_speed': reverse_speed if real else 0.}]),
         Node(package='limo_racing', executable='live_controller', output='screen',
@@ -48,7 +55,8 @@ def race_nodes(context):
                           'recovery_enabled': not real or require_amcl,
                           'reverse_timeout': 7.0 if require_amcl else 6.0,
                           'scan_base_frame': 'base_link' if real else '',
-                          'hardware_cmd_topic': '/limo/ack_cmd' if profile.enable_motion else '',
+                          'hardware_cmd_topic': drive_topic if profile.enable_motion else '',
+                          'limo_twist_control': twist_hardware,
                           'require_amcl': require_amcl,
                           'cmd_topic': '/live/controller_cmd',
                           'allow_legacy_start': False,
@@ -63,6 +71,7 @@ def generate_launch_description():
                               description='YAML map override; otherwise use /map from localization'),
         DeclareLaunchArgument('real', default_value='false', choices=['true', 'false']),
         DeclareLaunchArgument('enable_motion', default_value='false', choices=['true', 'false']),
+        DeclareLaunchArgument('limo_twist', default_value='false', choices=['true', 'false']),
         DeclareLaunchArgument('max_speed', default_value=''),
         DeclareLaunchArgument('wheelbase', default_value=''),
         DeclareLaunchArgument('max_steer', default_value=''),

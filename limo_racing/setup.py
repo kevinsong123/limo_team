@@ -5,7 +5,7 @@ package_name = 'limo_racing'
 
 setup(
     name=package_name,
-    version='0.16.0',
+    version='0.16.1',
     packages=[package_name],
     data_files=[
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
