@@ -36,6 +36,7 @@ def launch_args(mode, map_file, wall_min, wall_target, profile=None, *, standalo
         args.append(f'map_file:={map_file}')
     if standalone:
         return args + [f'enable_motion:={str(profile.enable_motion).lower()}',
+                       f'limo_twist:={str(profile.limo_twist).lower()}',
                        f'drive_strategy:={mode}', f'rviz:={str(rviz).lower()}']
     args += ['reverse_speed:=0.0' if profile.ackermann else 'reverse_speed:=1.0',
              'auto_start:=false', f'drive_strategy:={mode}']
@@ -177,9 +178,12 @@ class RaceConsole:
         if not sys.stdin.isatty():
             print('TTY가 필요합니다. docker exec -it ... 및 ros2 run ...으로 실행하세요.',file=sys.stderr)
             return 2
-        print('LIMO Race Console v0.16')
+        print('LIMO Race Console v0.16.1')
         if self.profile.ackermann:
-            output = '/limo/ack_cmd' if self.profile.enable_motion else '/live/ackermann_preview'
+            if self.profile.limo_twist:
+                output = '/cmd_vel' if self.profile.enable_motion else '/live/twist_preview'
+            else:
+                output = '/limo/ack_cmd' if self.profile.enable_motion else '/live/ackermann_preview'
             print(f'Ackermann output: {output} | speed limit: {self.profile.max_speed:.2f} m/s')
         print('명령: global (GLOBAL 추종 준비) | race (GLOBAL+LOCAL 준비) | g (출발) | s (정지) | status | logs | q')
         try:
@@ -247,6 +251,8 @@ def real_main():
     parser=argparse.ArgumentParser(description='Load a saved map and race with the real Ackermann LIMO')
     parser.add_argument('map', type=Path, help='Path to the saved YAML with its matching PGM')
     parser.add_argument('--preview', action='store_true', help='Publish preview commands only')
+    parser.add_argument('--limo-twist', action='store_true',
+                        help='Use the LIMO chassis Twist interface in Ackermann mode')
     parser.add_argument('--rviz', action='store_true', help='Open RViz in this machine')
     parser.add_argument('--max-speed', type=float, default=.20, help='Forward limit in m/s')
     parser.add_argument('--log-dir', default='/tmp/limo_live_race_logs')
@@ -254,7 +260,8 @@ def real_main():
     map_file=args.map.expanduser().resolve()
     try:
         load_saved_map(map_file)
-        profile=drive_profile(real=True,enable_motion=not args.preview,max_speed=args.max_speed)
+        profile=drive_profile(real=True,enable_motion=not args.preview,max_speed=args.max_speed,
+                              limo_twist=args.limo_twist)
     except (OSError, TypeError, ValueError, YAMLError) as exc:
         parser.error(str(exc))
     def handle_hangup(_signum, _frame):

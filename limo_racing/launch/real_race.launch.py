@@ -9,6 +9,7 @@ from launch_ros.substitutions import FindPackageShare
 def generate_launch_description():
     race_args = {
         'enable_motion': 'false',
+        'limo_twist': 'false',
         'max_speed': '0.20',
         'wheelbase': '0.20',
         'max_steer': '0.42',

@@ -39,6 +39,9 @@ def test_race_console_launches_one_disarmed_session_with_the_saved_map():
     assert {'map_file:=/maps/track.yaml', 'rviz:=false', 'enable_motion:=true',
             'drive_strategy:=race'} <= set(args)
     assert 'auto_start:=true' not in args
+    twist = drive_profile(real=True, enable_motion=True, limo_twist=True)
+    assert 'limo_twist:=true' in launch_args('race', '/maps/track.yaml', .34, .43,
+                                             twist, standalone=True)
 
 
 def test_off_route_vehicle_waits_for_a_local_rejoin():
@@ -133,6 +136,7 @@ def test_real_launch_shares_geometry_clock_and_arming_with_all_nodes(monkeypatch
     stub_module(monkeypatch, 'launch_ros.actions', Node=NS)
     path = Path(__file__).resolve().parents[1] / 'launch' / 'live_race.launch.py'
     launch = load_module('test_real_race_launch', path)
+    monkeypatch.setattr(launch, 'require_stop_fix', lambda: None)
     description = launch.generate_launch_description()
     defaults = dict(description[:-1])
 
@@ -157,10 +161,20 @@ def test_real_launch_shares_geometry_clock_and_arming_with_all_nodes(monkeypatch
             assert params[name]['wheelbase'] == control['wheelbase']
             assert params[name]['max_steer'] == control['max_steer']
             assert params[name]['max_speed'] == control['max_speed']
+    twist_nodes = description[-1]({**defaults, 'real': 'true', 'require_amcl': 'true',
+                                   'enable_motion': 'true', 'limo_twist': 'true'})
+    params = {node.executable: node.parameters[0] for node in twist_nodes}
+    assert params['live_controller']['hardware_cmd_topic'] == '/cmd_vel'
+    assert params['live_controller']['limo_twist_control']
+    assert params['live_cmd_guard']['limo_twist']
+    assert not params['live_cmd_guard']['use_sim_time']
 
 
-@pytest.mark.parametrize('motion,topic', ((False, '/live/ackermann_preview'), (True, '/limo/ack_cmd')))
-def test_guard_uses_one_output_and_stops_stale_commands(monkeypatch, motion, topic):
+@pytest.mark.parametrize('motion,twist,topic', (
+    (False, False, '/live/ackermann_preview'), (True, False, '/limo/ack_cmd'),
+    (False, True, '/live/twist_preview'), (True, True, '/cmd_vel'),
+))
+def test_guard_uses_one_output_and_stops_stale_commands(monkeypatch, motion, twist, topic):
     class Twist:
         def __init__(self, speed=0., yaw=0.):
             self.linear = NS(x=speed)
@@ -168,8 +182,9 @@ def test_guard_uses_one_output_and_stops_stale_commands(monkeypatch, motion, top
 
     class FakeNode:
         def __init__(self, name):
-            self.params = {'ackermann': True, 'enable_motion': motion}
+            self.params = {'ackermann': True, 'enable_motion': motion, 'limo_twist': twist}
             self.published = []
+            self.mode_published = []
 
         def declare_parameter(self, name, default):
             self.params.setdefault(name, default)
@@ -181,6 +196,8 @@ def test_guard_uses_one_output_and_stops_stale_commands(monkeypatch, motion, top
             pass
 
         def create_publisher(self, _type, output, _depth):
+            if output == '/live/limo_ackermann_ok':
+                return NS(publish=self.mode_published.append)
             self.output = output
             return NS(publish=self.published.append)
 
@@ -195,26 +212,51 @@ def test_guard_uses_one_output_and_stops_stale_commands(monkeypatch, motion, top
     stub_module(monkeypatch, 'rclpy.node', Node=FakeNode)
     stub_module(monkeypatch, 'geometry_msgs.msg', Twist=Twist)
     stub_module(monkeypatch, 'std_msgs.msg', Bool=NS)
-    stub_module(monkeypatch, 'ackermann_msgs.msg', AckermannDrive=NS)
+    if twist:
+        monkeypatch.setitem(sys.modules, 'ackermann_msgs.msg', None)
+        stub_module(monkeypatch, 'limo_msgs.msg', LimoStatus=NS)
+    else:
+        stub_module(monkeypatch, 'ackermann_msgs.msg', AckermannDrive=NS)
     path = Path(__file__).resolve().parents[1] / 'limo_racing' / 'cmd_guard.py'
     guard_module = load_module('limo_racing.test_guard_module', path)
     clock = [10.]
     monkeypatch.setattr(guard_module, 'time', NS(monotonic=lambda: clock[0]))
     guard = guard_module.CommandGuard()
     assert guard.output == topic
+    def last_speed():
+        last = guard.published[-1]
+        return last.linear.x if twist else last.speed
+
     guard.on_cmd(Twist(.8, .5))
     guard.on_active(NS(data=True))
     guard.tick()
-    assert guard.published[-1].speed == 0.
+    assert last_speed() == 0.
+    if twist and motion:
+        guard.on_cmd(Twist(.8, .5))
+        guard.tick()
+        assert last_speed() == 0.
+        guard.on_mode(NS(motion_mode=1, error_code=0))
     guard.on_cmd(Twist(.8, .5))
     guard.tick()
-    assert guard.published[-1].speed == .20
-    assert guard.published[-1].steering_angle == pytest.approx(math.atan2(.2*.5, .8))
+    assert last_speed() == .20
+    if twist:
+        assert guard.published[-1].angular.z == pytest.approx(.5 * .20 / .8)
+    else:
+        assert guard.published[-1].steering_angle == pytest.approx(math.atan2(.2*.5, .8))
+    if twist and motion:
+        guard.on_mode(NS(motion_mode=0, error_code=0))
+        guard.tick()
+        assert last_speed() == 0. and not guard.mode_published[-1].data
+        clock[0] += .51
+        guard.on_cmd(Twist(.8, .5))
+        guard.on_active(NS(data=True))
+        guard.tick()
+        assert last_speed() == 0. and not guard.mode_published[-1].data
     clock[0] += .36
     guard.tick()
-    assert guard.published[-1].speed == 0.
+    assert last_speed() == 0.
     guard.on_cmd(Twist(.2, .1))
     guard.on_active(NS(data=True))
     guard.tick()
     guard.on_active(NS(data=False))
-    assert guard.published[-1].speed == 0.
+    assert last_speed() == 0.

@@ -46,6 +46,7 @@ class LiveController(Node):
         self.declare_parameter('max_scan_age',0.35)
         self.declare_parameter('scan_base_frame','')
         self.declare_parameter('hardware_cmd_topic','')
+        self.declare_parameter('limo_twist_control',False)
         self.declare_parameter('require_amcl',False)
         # Brief map->odom lookup jitter may use the *last* valid transform
         # with new odometry; extended localization loss always stops.
@@ -96,6 +97,9 @@ class LiveController(Node):
         self.scan=None;self.scan_seen=0;self.scan_yaw=0.
         self.scan_base_frame=self.get_parameter('scan_base_frame').value
         self.hardware_cmd_topic=self.get_parameter('hardware_cmd_topic').value
+        self.limo_twist_control=bool(self.get_parameter('limo_twist_control').value)
+        self.limo_mode_ok=False
+        self.limo_mode_seen=float('-inf')
         self.require_amcl=bool(self.get_parameter('require_amcl').value)
         self.amcl_initialized=False
         self.pose=None;self.curr_v=0.;self.pose_seen=0
@@ -149,6 +153,8 @@ class LiveController(Node):
         if self.require_amcl:
             self.create_subscription(PoseWithCovarianceStamped,'/amcl_pose',self.on_amcl_pose,1)
             self.create_subscription(PoseWithCovarianceStamped,'/initialpose',self.on_initial_pose,1)
+        if self.limo_twist_control:
+            self.create_subscription(Bool,'/live/limo_ackermann_ok',self.on_limo_mode,1)
         # Legacy Bool start topic remains for compatibility. Prefer this node's
         # SetBool service: no separate live_start process is necessary.
         if bool(self.get_parameter('allow_legacy_start').value):
@@ -328,6 +334,13 @@ class LiveController(Node):
                 and self.mode_stamp==self.local_stamp and now-self.local_seen<max_age
                 and now-self.mode_seen<max_age)
 
+    def on_limo_mode(self,msg):
+        self.limo_mode_ok=msg.data
+        self.limo_mode_seen=time.monotonic()
+
+    def _limo_mode_ready(self,now):
+        return self.limo_mode_ok and now-self.limo_mode_seen<.50
+
     def _readiness_issues(self,now,starting=False):
         """Minimum fresh data for safe immediate motion; never bypass live grid."""
         issues=[]
@@ -348,12 +361,19 @@ class LiveController(Node):
                 issues.append('front clearance')
         if self.hardware_cmd_topic:
             subscribers=self.get_subscriptions_info_by_topic(self.hardware_cmd_topic)
-            if not any(info.topic_type=='ackermann_msgs/msg/AckermannDrive' and
-                       info.node_name not in ('ros2cli','_ros2cli') and
-                       not info.node_name.startswith('_ros2cli_') for info in subscribers):
-                issues.append('Ackermann driver subscription')
+            if self.limo_twist_control:
+                driver_found=any(info.topic_type=='geometry_msgs/msg/Twist' and
+                                 info.node_name=='limo_base' for info in subscribers)
+            else:
+                driver_found=any(info.topic_type=='ackermann_msgs/msg/AckermannDrive' and
+                                 info.node_name not in ('ros2cli','_ros2cli') and
+                                 not info.node_name.startswith('_ros2cli_') for info in subscribers)
+            if not driver_found:
+                issues.append(f'Ackermann driver subscription ({self.hardware_cmd_topic})')
             if self.count_publishers(self.hardware_cmd_topic) != 1:
-                issues.append('expected one Ackermann command publisher')
+                issues.append(f'expected one drive command publisher ({self.hardware_cmd_topic})')
+        if self.limo_twist_control and not self._limo_mode_ready(now):
+            issues.append('LIMO status: require motion_mode=1 and error_code=0')
         if self.strategy=='race' and not self.atomic_plan_received:
             issues.append('LOCAL planner initial response')
         return issues
@@ -858,6 +878,9 @@ class LiveController(Node):
             self._report_drive_mode('STOP')
             return
         now=time.monotonic()
+        if self.limo_twist_control and not self._limo_mode_ready(now):
+            self._emergency_stop('LIMO Ackermann status missing, stale, or reports a fault')
+            return
         if self.recovery_stage!='NORMAL':
             if self.require_amcl and self._readiness_issues(now):
                 self.stop();self._report_drive_mode('WAIT_SENSORS')

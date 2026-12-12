@@ -1,4 +1,35 @@
-# LIMO Racing — ROS 2 Humble (v0.16.0)
+# LIMO Racing — ROS 2 Humble (v0.16.1)
+
+## `/cmd_vel`을 구독하는 LIMO 차체
+
+`/limo/limo_base`가 `geometry_msgs/msg/Twist`로 `/cmd_vel`을 구독하는 장비에서는
+`run_real_race.sh` 명령의 지도 경로 뒤에 `--limo-twist`를 붙입니다. 이 구성은
+`ackermann_msgs` 설치 없이 실행됩니다. `--preview`를 붙이면 확인용 토픽에만
+명령을 보냅니다. 실제 주행에서는 기존 위치·경로 조건에 더해 `/limo_status`의
+최신 `motion_mode: 1`, `error_code: 0`과 차체 구독을 확인합니다.
+
+일부 `limo_base` 버전은 아커만 모드에서 정지 명령 `(0, 0)`을 나눗셈에 사용합니다.
+이 드라이버에서는 차를 정지시킨 상태에서 기존 주행 콘솔과 차체 launch를 종료하고,
+소프트웨어 변경 권한이 있는 경우 아래를 **`limo_humble` Docker 안에서** 실행합니다.
+수정기는 확인된 콜백만 수정하고 같은 디렉터리에 원본을 백업합니다.
+
+```bash
+source /opt/ros/humble/setup.bash
+python3 /home/agilex/Documents/limo_team/limo_racing/limo_racing/limo_driver_stop.py --apply
+cd /home/agilex/Documents/limo_basic_ws
+colcon build --packages-select limo_base --symlink-install
+source install/setup.bash
+```
+
+드라이버 빌드가 끝나면 사용하던 차체·LiDAR launch를 다시 시작합니다. 실제 모드의
+실행 예시는 다음과 같습니다. 지도는 본체에서 만든 YAML과 PGM을 함께 사용합니다.
+
+```bash
+sudo docker exec -it limo_humble bash "$HOME/Documents/limo_team/limo_racing/run_real_race.sh" \
+  "$HOME/Documents/maps/limo_track.yaml" --limo-twist
+```
+
+기존 `/limo/ack_cmd` 차체는 아래의 기본 실행 방식을 사용합니다.
 
 ## 실차 아커만 레이스 한 명령 실행
 
