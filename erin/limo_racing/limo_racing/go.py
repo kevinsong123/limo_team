@@ -15,13 +15,13 @@ def main():
     msg = Bool()
     msg.data = not stop
     t0 = time.time()
-    while pub.get_subscription_count() == 0 and time.time() - t0 < 10.0:  # wait for racer
+    while pub.get_subscription_count() == 0 and time.time() - t0 < 30.0:  # wait for racer (slow discovery on LIMO)
         rclpy.spin_once(node, timeout_sec=0.1)
     if pub.get_subscription_count() == 0:
         print('[FAIL] racer not found. Is racer running with the same ROS_DOMAIN_ID / ROS_LOCALHOST_ONLY?')
     else:
         t1 = time.time()
-        while time.time() - t1 < 1.0:  # send a few times
+        while time.time() - t1 < 2.0:  # send a few times
             pub.publish(msg)
             rclpy.spin_once(node, timeout_sec=0.1)
         print('STOP sent' if stop else 'GO sent (racer found)')

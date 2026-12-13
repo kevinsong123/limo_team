@@ -152,6 +152,7 @@ class Racer(Node):
         self.status = 'waiting'
         self.last_plan = 0.0
         self.last_pose_ok = 0.0
+        self.last_pose = None      # short TF hiccup -> reuse last pose for up to 0.3 s
         self.prev_i = None
         self.s_prog = 0.0
         self.lap_start = None
@@ -266,6 +267,10 @@ class Racer(Node):
             return self.stop('waiting for /map (map_server running?)')
         pose = self.lookup(self.map_frame, self.base_frame)
         now = self.get_clock().now().nanoseconds * 1e-9
+        if pose is not None:
+            self.last_pose, self.last_pose_ok = pose, now
+        elif self.last_pose is not None and 0.0 <= now - self.last_pose_ok < 0.3:
+            pose = self.last_pose   # brief TF gap on a busy LIMO: don't jump to LIDAR fallback
         if not self.started:
             if pose is not None and not self.ready_logged:
                 self.ready_logged = True

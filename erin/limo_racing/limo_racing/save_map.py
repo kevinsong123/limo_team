@@ -38,7 +38,8 @@ def main():
             os.remove(f)
         print('[1/3] saving map ->', base)
         cmd = ['ros2', 'run', 'nav2_map_server', 'map_saver_cli', '-f', base,
-               '--ros-args', '-p', 'use_sim_time:=%s' % ('false' if REAL else 'true')]
+               '--ros-args', '-p', 'use_sim_time:=%s' % ('false' if REAL else 'true'),
+               '-p', 'save_map_timeout:=10.0']  # default 2 s is too short on a slow LIMO
         r = subprocess.run(cmd, timeout=60)
         for _ in range(20):
             if os.path.isfile(yaml_path):
