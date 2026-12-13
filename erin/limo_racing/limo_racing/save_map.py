@@ -17,7 +17,9 @@ import time
 
 import numpy as np
 
-WS = os.environ.get('LIMO_WS', '/home/erin/ws_limo_humble_ackermann')
+from limo_racing.env import REAL, workspace
+
+WS = workspace()
 EXPECTED_LENGTH = (45.5, 49.0)  # IFAC roboracer track centerline length [m]
 
 
@@ -36,7 +38,7 @@ def main():
             os.remove(f)
         print('[1/3] saving map ->', base)
         cmd = ['ros2', 'run', 'nav2_map_server', 'map_saver_cli', '-f', base,
-               '--ros-args', '-p', 'use_sim_time:=true']
+               '--ros-args', '-p', 'use_sim_time:=%s' % ('false' if REAL else 'true')]
         r = subprocess.run(cmd, timeout=60)
         for _ in range(20):
             if os.path.isfile(yaml_path):
@@ -62,7 +64,7 @@ def main():
         print('\n[FAIL] %s\n  -> track is not one closed loop in the map. Drive the missing part again '
               '(keep SLAM running) and re-run save_map.' % e)
         sys.exit(1)
-    ok = EXPECTED_LENGTH[0] <= L <= EXPECTED_LENGTH[1]
+    ok = REAL or EXPECTED_LENGTH[0] <= L <= EXPECTED_LENGTH[1]  # real track: length unknown
     print('   centerline length %.2f m (normal %.1f~%.1f m), narrowest %.2f m'
           % (L, EXPECTED_LENGTH[0], EXPECTED_LENGTH[1], 2 * cl[:, 2].min()))
 
@@ -87,7 +89,9 @@ def main():
     except Exception:
         pass
     print('\n   raceline %.2f m -> %s' % (L1, out_csv))
-    if ok:
+    if ok and REAL:
+        print('\n[OK] raceline saved. Check exam_raceline.png, then SLAM off -> localization -> racer')
+    elif ok:
         print('\n[OK] map looks good. Next: Ctrl+C the mapping launch, then\n'
               '     ros2 launch limo_racing race.launch.py')
     else:

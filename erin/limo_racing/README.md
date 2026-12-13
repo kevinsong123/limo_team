@@ -41,6 +41,37 @@ ros2 launch limo_car roboracer_sim.launch.py world:=/home/erin/ws_limo_humble_ac
 ```
 `map.launch.py` / `race.launch.py` 는 연습·디버깅용 묶음 실행.
 
+## 실물 LIMO Pro (limo_humble 도커 안)
+시뮬은 그대로이고, 실물에서는 `LIMO_REAL=1`만 켜면 실물 설정(v_max 0.3, 휠베이스 0.20, 후진 0.12 m/s, use_sim_time 끔)으로 바뀜.
+Gazebo, adapter, map.launch.py / race.launch.py 는 실물에서 안 씀.
+
+```
+# 처음 한 번 (도커 안)
+mkdir -p /home/agilex/Documents/erin_ws/src /home/agilex/Documents/erin_ws/maps
+cp -r /home/agilex/Documents/limo_team/erin/limo_racing /home/agilex/Documents/erin_ws/src/
+cp /home/agilex/Documents/limo_team/erin/*.yaml /home/agilex/Documents/erin_ws/
+cd /home/agilex/Documents/erin_ws && source /opt/ros/humble/setup.bash
+colcon build --packages-select limo_racing --symlink-install
+
+# 각 터미널 (sudo docker exec -it limo_humble bash)
+export LIMO_REAL=1
+export LIMO_WS=/home/agilex/Documents/erin_ws
+export ROS_DOMAIN_ID=30
+source /opt/ros/humble/setup.bash
+source <드라이버 install/setup.bash>
+cd $LIMO_WS && source install/setup.bash
+
+# 순서
+(차체+LiDAR launch)                                                                              # T1
+ros2 launch slam_toolbox online_async_launch.py slam_params_file:=slam_params.yaml use_sim_time:=false  # T2, 리모컨으로 한 바퀴
+ros2 run limo_racing save_map                                                                    # T3 (맵 저장 + raceline)
+ros2 launch nav2_bringup localization_launch.py map:=maps/exam_map.yaml params_file:=nav2_localization_params.yaml use_sim_time:=false  # T2 (SLAM 끄고)
+rviz2   # 2D Pose Estimate
+ros2 run limo_racing racer      # T3 -> READY
+ros2 run limo_racing go         # T4 출발 / ros2 run limo_racing go stop
+```
+팀 패키지(limo_racing_v0_16_2_pro)와 패키지 이름이 같으므로 같은 터미널에서 두 install을 함께 source하지 말 것.
+
 ## racer 옵션
 `ros2 run limo_racing racer --ros-args -p v_max:=0.8` (기본 0.8), `-p raceline_csv:=...`
 

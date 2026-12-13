@@ -174,7 +174,8 @@ def optimise(cl, step=0.15, half_width=0.155, margin=0.15, kappa_max=1.1,
 def main():
     import sys
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    _ws = os.environ.get('LIMO_WS', '/home/erin/ws_limo_humble_ackermann')
+    from limo_racing.env import workspace
+    _ws = workspace()
     ap.add_argument('map_yaml', nargs='?', default='')
     ap.add_argument('out_csv', nargs='?', default=os.path.join(_ws, 'maps', 'exam_raceline.csv'))
     ap.add_argument('--start', nargs=2, type=float, default=[0.0, 0.0], help='트랙 위 한 점 (출발 위치)')

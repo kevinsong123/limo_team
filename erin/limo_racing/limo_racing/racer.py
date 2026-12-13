@@ -33,8 +33,16 @@ from limo_racing.racing_core import (RefPath, PurePursuit, StaticMap, ObstacleMe
                                      gap_follow)
 from limo_racing.global_path_publisher import load_raceline
 from rclpy.parameter import Parameter
+from limo_racing.env import REAL, workspace
 
-WS = os.environ.get('LIMO_WS', '/home/erin/ws_limo_humble_ackermann')
+WS = workspace()
+
+# Real LIMO Pro defaults (export LIMO_REAL=1). Gazebo keeps the original values.
+D = dict(v_max=0.8, a_lat_max=2.0, reverse_speed=0.3, reverse_time=1.5, wheelbase=0.24,
+         rear_offset=0.12, v_tight=0.55)
+if REAL:
+    D.update(v_max=0.3, a_lat_max=1.0, reverse_speed=0.12, reverse_time=2.0, wheelbase=0.20,
+             rear_offset=0.10, v_tight=0.25)
 
 
 def yaw_of(q):
@@ -44,27 +52,27 @@ def yaw_of(q):
 class Racer(Node):
     def __init__(self):
         super().__init__('racer')
-        try:  # Gazebo course: always use simulation time (no need to type use_sim_time:=true)
-            if not self.get_parameter('use_sim_time').value:
+        try:  # Gazebo course: always use simulation time. Real LIMO: wall clock (no /clock)
+            if not REAL and not self.get_parameter('use_sim_time').value:
                 self.set_parameters([Parameter('use_sim_time', Parameter.Type.BOOL, True)])
         except Exception:
             pass
         P = self.declare_parameter
         P('raceline_csv', os.path.join(WS, 'maps', 'exam_raceline.csv'))
         P('avoid', True)
-        P('v_max', 0.8)            # 최고 속도 [m/s] (1.0까지 가능: -p v_max:=1.0)
+        P('v_max', D['v_max'])            # 최고 속도 [m/s] (1.0까지 가능: -p v_max:=1.0)
         P('speed_scale', 1.0)      # 레이싱 라인 속도 프로파일 배율
-        P('a_lat_max', 2.0)        # 횡가속 제한 -> 곡률 기반 감속 [m/s^2]
+        P('a_lat_max', D['a_lat_max'])        # 횡가속 제한 -> 곡률 기반 감속 [m/s^2]
         P('ld_min', 0.45)          # lookahead 최소 [m]
         P('ld_max', 1.2)           # lookahead 최대 [m]
         P('ld_gain', 0.6)          # lookahead = ld_min + ld_gain * v
         P('ld_tight', 0.5)         # 좁은 틈/회피 중 lookahead [m] (짧을수록 경로를 바짝 따라감)
-        P('reverse_speed', 0.3)    # 막혔을 때 후진 속도 [m/s]
-        P('reverse_time', 1.5)     # 후진 시간 [s]
+        P('reverse_speed', D['reverse_speed'])    # 막혔을 때 후진 속도 [m/s]
+        P('reverse_time', D['reverse_time'])     # 후진 시간 [s]
         P('kp_lat', 0.0)           # 횡오차 P 보정 (곡률 단위, 0 = 순수 pure pursuit)
         P('kd_lat', 0.0)           # 횡오차 D 보정
-        P('wheelbase', 0.24)
-        P('rear_offset', 0.12)     # base_link -> 뒷바퀴축 거리
+        P('wheelbase', D['wheelbase'])
+        P('rear_offset', D['rear_offset'])     # base_link -> 뒷바퀴축 거리
         P('max_steer', 0.42)
         # local planner
         P('car_half_length', 0.17)
@@ -74,7 +82,7 @@ class Racer(Node):
         P('want_clearance', 0.15)  # 장애물과 이만큼은 떨어지고 싶다 [m]
         P('max_offset', 0.8)       # 레이싱 라인에서 최대 횡 오프셋 [m]
         P('horizon', 3.0)          # 후보 경로 길이 [m]
-        P('v_tight', 0.55)         # 좁은 틈 통과 속도 [m/s]
+        P('v_tight', D['v_tight'])         # 좁은 틈 통과 속도 [m/s]
         P('avoid_trigger_clearance', 0.15)  # global path가 장애물에 이만큼 가까워지면 AVOID [m]
         P('wall_margin', 0.33)     # 지도 벽에서 이 거리 이내 LiDAR 점은 벽으로 간주 [m]
         P('obstacle_memory', 1.2)  # 장애물 점 기억 시간 [s] (짧을수록 위치추정 흔들림에 덜 번짐)
@@ -86,6 +94,7 @@ class Racer(Node):
         P('map_frame', 'map')
         P('base_frame', 'base_link')
         P('cmd_topic', '/cmd_vel')
+        P('odom_topic', '/odom')   # real LIMO: /odom (some drivers: /wheel/odom)
         g = lambda n: self.get_parameter(n).value
 
         if not os.path.isfile(g('raceline_csv')):
@@ -154,7 +163,7 @@ class Racer(Node):
                              reliability=ReliabilityPolicy.RELIABLE)
         self.create_subscription(OccupancyGrid, '/map', self.on_map, map_qos)
         self.create_subscription(LaserScan, '/scan', self.on_scan, qos_profile_sensor_data)
-        self.create_subscription(Odometry, '/odom', self.on_odom, 10)
+        self.create_subscription(Odometry, g('odom_topic'), self.on_odom, 10)
         self.create_subscription(Bool, '/race_start', self.on_start, 10)
         self.cmd_pub = self.create_publisher(Twist, g('cmd_topic'), 10)
         self.local_pub = self.create_publisher(Path, '/local_path', 1)
@@ -173,8 +182,9 @@ class Racer(Node):
             ps.pose.orientation.z, ps.pose.orientation.w = math.sin(pyaw / 2), math.cos(pyaw / 2)
             self.gpath_msg.poses.append(ps)
         self.create_timer(1.0, self.publish_gpath)
-        self.get_logger().info('racer: avoid=%s, raceline %.2f m, waiting for /map and TF %s->%s'
-                               % (self.avoid, self.ref.length, self.map_frame, self.base_frame))
+        self.get_logger().info('racer [%s]: avoid=%s, v_max=%.2f, raceline %.2f m, waiting for /map and TF %s->%s'
+                               % ('REAL' if REAL else 'SIM', self.avoid, self.v_max, self.ref.length,
+                                  self.map_frame, self.base_frame))
 
     # ------------------------------------------------------------------ inputs
     def on_map(self, msg):
