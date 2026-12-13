@@ -72,6 +72,13 @@ ros2 run limo_racing go         # T4 출발 / ros2 run limo_racing go stop
 ```
 팀 패키지(limo_racing_v0_16_2_pro)와 패키지 이름이 같으므로 같은 터미널에서 두 install을 함께 source하지 말 것.
 
+## 실물 자동 복구 (v4)
+- 출발 전(READY 전): 로봇이 raceline 반대 방향을 보고 있으면 raceline 방향을 자동으로 뒤집음
+- 벽에 박혀 안 움직임(명령 > 0, 속도 ~0, 1.5 s): 후진 후 재계획 (GLOBAL/AVOID/LIDAR 모든 모드)
+- AMCL 위치가 트랙 밖으로 튀거나 TF 끊김 1 s 이상: 마지막으로 믿을 수 있던 위치 + 그 뒤 LiDAR odom 이동량으로
+  /initialpose 를 자동 발행해 AMCL 재설정 (4 s 간격, 예측 위치도 트랙 밖이면 하지 않음)
+- 위치가 회복되면 LIDAR 보조 주행 -> GLOBAL 자동 복귀
+
 ## racer 옵션
 `ros2 run limo_racing racer --ros-args -p v_max:=0.8` (기본 0.8), `-p raceline_csv:=...`
 

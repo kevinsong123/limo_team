@@ -21,7 +21,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
-from geometry_msgs.msg import Twist, PoseStamped, Point
+from geometry_msgs.msg import Twist, PoseStamped, Point, PoseWithCovarianceStamped
 from nav_msgs.msg import OccupancyGrid, Odometry, Path
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import String, Bool
@@ -153,6 +153,11 @@ class Racer(Node):
         self.last_plan = 0.0
         self.last_pose_ok = 0.0
         self.last_pose = None      # short TF hiccup -> reuse last pose for up to 0.3 s
+        self.odom_pose = None      # latest (x, y, yaw) in the odom frame
+        self.good = None           # (map pose, odom pose, t) while localization was trusted
+        self.lost_since = None
+        self.last_reloc = -1e9
+        self.oriented = False
         self.prev_i = None
         self.s_prog = 0.0
         self.lap_start = None
@@ -174,14 +179,8 @@ class Racer(Node):
         self.create_timer(self.ctrl_dt, self.control)
         # also publish the global path for RViz (/global_path)
         self.gpath_pub = self.create_publisher(Path, '/global_path', map_qos)
-        self.gpath_msg = Path()
-        self.gpath_msg.header.frame_id = self.map_frame
-        for px, py, pyaw in zip(self.ref.x[::2], self.ref.y[::2], self.ref.yaw[::2]):
-            ps = PoseStamped()
-            ps.header.frame_id = self.map_frame
-            ps.pose.position.x, ps.pose.position.y = float(px), float(py)
-            ps.pose.orientation.z, ps.pose.orientation.w = math.sin(pyaw / 2), math.cos(pyaw / 2)
-            self.gpath_msg.poses.append(ps)
+        self.init_pub = self.create_publisher(PoseWithCovarianceStamped, '/initialpose', 1)
+        self.build_gpath()
         self.create_timer(1.0, self.publish_gpath)
         self.get_logger().info('racer [%s]: avoid=%s, v_max=%.2f, raceline %.2f m, waiting for /map and TF %s->%s'
                                % ('REAL' if REAL else 'SIM', self.avoid, self.v_max, self.ref.length,
@@ -216,6 +215,7 @@ class Racer(Node):
         t = msg.twist.twist.linear
         q = msg.pose.pose.orientation
         yaw = yaw_of(q)
+        self.odom_pose = (msg.pose.pose.position.x, msg.pose.pose.position.y, yaw)
         v_world = t.x * math.cos(yaw) + t.y * math.sin(yaw)
         v_body = t.x
         # body-frame publishers: |v_body| matches speed; world-frame ones: projection does.
@@ -272,6 +272,13 @@ class Racer(Node):
         elif self.last_pose is not None and 0.0 <= now - self.last_pose_ok < 0.3:
             pose = self.last_pose   # brief TF gap on a busy LIMO: don't jump to LIDAR fallback
         if not self.started:
+            if pose is not None and not self.oriented:
+                i0, d0 = self.ref.project(pose[0], pose[1])
+                if abs(d0) < self.lost_offset:
+                    self.oriented = True
+                    if abs(wrap(pose[2] - self.ref.yaw[i0])) > math.pi / 2:
+                        self.reverse_ref()
+                        self.get_logger().info('robot faces the other way -> raceline direction reversed')
             if pose is not None and not self.ready_logged:
                 self.ready_logged = True
                 self.get_logger().info('READY  ->  start with:  ros2 run limo_racing go')
@@ -291,8 +298,12 @@ class Racer(Node):
                 lost = dev > 0.45 or abs(d) > 1.2
             else:
                 lost = abs(d) > self.lost_offset or head_err > 1.2
+            pos_lost = abs(d) > self.lost_offset
+            if not lost and self.mode != 'LIDAR' and self.odom_pose is not None:
+                self.good = (pose, self.odom_pose, now)
         else:
             lost = True
+            pos_lost = True
 
         # ---------------- auxiliary LiDAR-only driving (localization unreliable) ----------------
         if self.mode != 'LIDAR' and lost:
@@ -314,6 +325,33 @@ class Racer(Node):
             if self.mode == 'LIDAR':
                 if self.scan_raw is None:
                     return self.stop('LIDAR fallback: no /scan')
+                # AMCL really lost (position / no TF) for > 1 s -> re-seed it (at most every 4 s)
+                if pos_lost and not good:
+                    if self.lost_since is None:
+                        self.lost_since = now
+                    elif now - self.lost_since > 1.0 and now - self.last_reloc > 4.0:
+                        self.last_reloc = now
+                        self.relocalize(now)
+                else:
+                    self.lost_since = None
+                # crashed into something while in LIDAR mode -> back up too
+                if now < self.reverse_until:
+                    cmd = Twist()
+                    cmd.linear.x = -self.rev_speed
+                    self.cmd_pub.publish(cmd)
+                    self.status = 'REVERSE'
+                    return
+                if self.last_cmd_v > 0.1 and abs(self.v_meas) < 0.03:
+                    if self.blocked_since is None:
+                        self.blocked_since = now
+                    elif now - self.blocked_since > 1.5:
+                        self.get_logger().warn('STUCK in LIDAR mode -> reversing %.1f s' % self.rev_time)
+                        self.reverse_until = now + self.rev_time
+                        self.blocked_since = None
+                        self.last_cmd_v = 0.0
+                        return
+                else:
+                    self.blocked_since = None
                 v, kappa, _ = gap_follow(*self.scan_raw)
                 cmd = Twist()
                 cmd.linear.x = float(v)
@@ -414,6 +452,56 @@ class Racer(Node):
         s.data = '%s v=%.2f kappa=%.2f offset=%.2f' % (
             self.status, v, kappa, L['offset'] if (self.mode == 'AVOID' and L) else 0.0)
         self.status_pub.publish(s)
+
+    def build_gpath(self):
+        self.gpath_msg = Path()
+        self.gpath_msg.header.frame_id = self.map_frame
+        for px, py, pyaw in zip(self.ref.x[::2], self.ref.y[::2], self.ref.yaw[::2]):
+            ps = PoseStamped()
+            ps.header.frame_id = self.map_frame
+            ps.pose.position.x, ps.pose.position.y = float(px), float(py)
+            ps.pose.orientation.z, ps.pose.orientation.w = math.sin(pyaw / 2), math.cos(pyaw / 2)
+            self.gpath_msg.poses.append(ps)
+
+    def reverse_ref(self):
+        """Drive the raceline the other way round (robot placed facing the opposite direction)."""
+        self.ref = RefPath(self.ref.xy[::-1].copy(), self.ref.v[::-1].copy())
+        if self.static_map is not None:
+            self.lp = LocalPlanner(self.ref, self.static_map, **self.lp_kwargs)
+        self.hint = None
+        self.build_gpath()
+        self.publish_gpath()
+
+    def relocalize(self, now):
+        """AMCL lost: re-seed it with (last trusted map pose) + (odometry moved since then).
+        LiDAR odometry does not slip like wheels, so this is a good guess after a crash."""
+        if self.good is None or self.odom_pose is None or now - self.good[2] > 30.0:
+            return False
+        (mx, my, myaw), (ox, oy, oyaw), _ = self.good
+        nx, ny, nyaw = self.odom_pose
+        c, s_ = math.cos(-oyaw), math.sin(-oyaw)             # odom motion in the old body frame
+        dx, dy = c * (nx - ox) - s_ * (ny - oy), s_ * (nx - ox) + c * (ny - oy)
+        dyaw = wrap(nyaw - oyaw)
+        px = mx + math.cos(myaw) * dx - math.sin(myaw) * dy
+        py = my + math.sin(myaw) * dx + math.cos(myaw) * dy
+        pyaw = wrap(myaw + dyaw)
+        _, d_pred = self.ref.project(px, py)
+        if abs(d_pred) > 1.0:     # prediction is off the track too -> don't trust it
+            return False
+        m = PoseWithCovarianceStamped()
+        m.header.frame_id = self.map_frame
+        m.header.stamp = self.get_clock().now().to_msg()
+        m.pose.pose.position.x, m.pose.pose.position.y = float(px), float(py)
+        m.pose.pose.orientation.z, m.pose.pose.orientation.w = math.sin(pyaw / 2), math.cos(pyaw / 2)
+        cov = [0.0] * 36
+        cov[0] = cov[7] = 0.15 ** 2
+        cov[35] = 0.25 ** 2
+        m.pose.covariance = cov
+        self.init_pub.publish(m)
+        self.hint = None
+        self.get_logger().warn('AMCL lost -> re-seeding pose from odometry: (%.2f, %.2f, %.0f deg)'
+                               % (px, py, math.degrees(pyaw)))
+        return True
 
     def publish_gpath(self):
         self.gpath_msg.header.stamp = self.get_clock().now().to_msg()

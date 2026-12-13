@@ -50,7 +50,9 @@ def load_map(yaml_path):
     img = np.flipud(img)  # row 0 = lowest y (map origin)
     neg = int(info.get('negate', 0))
     p = (img / 255.0) if neg else (255.0 - img) / 255.0  # occupancy probability
-    free = p < float(info.get('free_thresh', 0.25))
+    # map_saver writes unknown as 205 (p=0.196). Some yamls use free_thresh 0.25, which would
+    # turn unknown space into 'free' -> keep unknown blocked.
+    free = p < min(float(info.get('free_thresh', 0.25)), 0.19)
     occ = p > float(info.get('occupied_thresh', 0.65))
     res = float(info['resolution'])
     ox, oy = float(info['origin'][0]), float(info['origin'][1])
@@ -208,7 +210,8 @@ def main():
     cl_path = os.path.splitext(a.out_csv)[0] + '_centerline.csv'
     np.savetxt(cl_path, cl, delimiter=',', fmt='%.4f', header='x_m,y_m,w_tr_right_m,w_tr_left_m')
     print('centerline: %d pts, %.2f m, min width %.2f m -> %s' % (len(cl), L, 2 * cl[:, 2].min(), cl_path))
-    if not (45.5 <= L <= 49.0):
+    from limo_racing.env import REAL
+    if not REAL and not (45.5 <= L <= 49.0):  # Gazebo track only
         print('[WARN] track length %.1f m is unusual (normal ~47 m) -> map may be bent. Re-map if possible.' % L)
     p, res_ = optimise(cl, margin=a.margin, kappa_max=a.kappa_max)
     from scipy.ndimage import gaussian_filter1d
