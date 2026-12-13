@@ -1,0 +1,491 @@
+#!/usr/bin/env python3
+"""
+LIMO racer node  (Lookahead + Controller + Local Planner)
+
+  입력:  TF map->base_link (AMCL), /map (map_server), /scan, /odom
+  출력:  /cmd_vel (Twist: linear.x = 속도[m/s], angular.z = yaw rate[rad/s])
+         -> 조교님 ackermann_twist_adapter.py 가 조향각으로 변환해서 Gazebo로 보냄
+
+  avoid:=false (Q1) : 레이싱 라인을 lookahead + pure pursuit 로 추종
+  avoid:=true  (Q2) : 지도에 없는 LiDAR 점 = 장애물 -> 레이싱 라인 기준 좌우 오프셋 후보 경로
+                      중 충돌 없고 비용이 가장 낮은 경로를 골라 추종
+
+  디버그 토픽: /local_path, /lookahead_marker, /obstacle_points, /racer_status
+"""
+import math
+import os
+import time
+
+import numpy as np
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy, qos_profile_sensor_data
+from rclpy.time import Time
+from geometry_msgs.msg import Twist, PoseStamped, Point
+from nav_msgs.msg import OccupancyGrid, Odometry, Path
+from sensor_msgs.msg import LaserScan
+from std_msgs.msg import String, Bool
+from visualization_msgs.msg import Marker
+from tf2_ros import Buffer, TransformListener
+
+from limo_racing.racing_core import (RefPath, PurePursuit, StaticMap, ObstacleMemory,
+                                     LocalPlanner, lookahead_point, lookahead_distance, wrap,
+                                     gap_follow)
+from limo_racing.global_path_publisher import load_raceline
+from rclpy.parameter import Parameter
+
+WS = os.environ.get('LIMO_WS', '/home/erin/ws_limo_humble_ackermann')
+
+
+def yaw_of(q):
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+
+class Racer(Node):
+    def __init__(self):
+        super().__init__('racer')
+        try:  # Gazebo course: always use simulation time (no need to type use_sim_time:=true)
+            if not self.get_parameter('use_sim_time').value:
+                self.set_parameters([Parameter('use_sim_time', Parameter.Type.BOOL, True)])
+        except Exception:
+            pass
+        P = self.declare_parameter
+        P('raceline_csv', os.path.join(WS, 'maps', 'exam_raceline.csv'))
+        P('avoid', True)
+        P('v_max', 0.8)            # 최고 속도 [m/s] (1.0까지 가능: -p v_max:=1.0)
+        P('speed_scale', 1.0)      # 레이싱 라인 속도 프로파일 배율
+        P('a_lat_max', 2.0)        # 횡가속 제한 -> 곡률 기반 감속 [m/s^2]
+        P('ld_min', 0.45)          # lookahead 최소 [m]
+        P('ld_max', 1.2)           # lookahead 최대 [m]
+        P('ld_gain', 0.6)          # lookahead = ld_min + ld_gain * v
+        P('ld_tight', 0.5)         # 좁은 틈/회피 중 lookahead [m] (짧을수록 경로를 바짝 따라감)
+        P('reverse_speed', 0.3)    # 막혔을 때 후진 속도 [m/s]
+        P('reverse_time', 1.5)     # 후진 시간 [s]
+        P('kp_lat', 0.0)           # 횡오차 P 보정 (곡률 단위, 0 = 순수 pure pursuit)
+        P('kd_lat', 0.0)           # 횡오차 D 보정
+        P('wheelbase', 0.24)
+        P('rear_offset', 0.12)     # base_link -> 뒷바퀴축 거리
+        P('max_steer', 0.42)
+        # local planner
+        P('car_half_length', 0.17)
+        P('car_half_width', 0.155)
+        P('hard_margin', 0.02)     # 장애물과 이보다 가까우면 충돌로 판단 [m]
+        P('wall_hard_margin', 0.03)  # 벽과 이보다 가까우면 충돌로 판단 [m]
+        P('want_clearance', 0.15)  # 장애물과 이만큼은 떨어지고 싶다 [m]
+        P('max_offset', 0.8)       # 레이싱 라인에서 최대 횡 오프셋 [m]
+        P('horizon', 3.0)          # 후보 경로 길이 [m]
+        P('v_tight', 0.55)         # 좁은 틈 통과 속도 [m/s]
+        P('avoid_trigger_clearance', 0.15)  # global path가 장애물에 이만큼 가까워지면 AVOID [m]
+        P('wall_margin', 0.33)     # 지도 벽에서 이 거리 이내 LiDAR 점은 벽으로 간주 [m]
+        P('obstacle_memory', 1.2)  # 장애물 점 기억 시간 [s] (짧을수록 위치추정 흔들림에 덜 번짐)
+        P('debug_log', os.path.join(WS, 'racer_debug.jsonl'))        # 경로를 주면 플래너 상태를 JSON 줄로 기록 (문제 분석용)
+        P('autostart', False)       # False: wait for `ros2 run limo_racing go` (/race_start)
+        P('lost_offset', 1.5)      # raceline에서 이만큼 벗어나면 위치추정 이상으로 보고 LiDAR 보조 주행 [m]
+        P('control_rate', 20.0)
+        P('plan_rate', 10.0)
+        P('map_frame', 'map')
+        P('base_frame', 'base_link')
+        P('cmd_topic', '/cmd_vel')
+        g = lambda n: self.get_parameter(n).value
+
+        if not os.path.isfile(g('raceline_csv')):
+            raise SystemExit('raceline not found: %s\n -> run: ros2 run limo_racing make_raceline '
+                             'maps/exam_map.yaml maps/exam_raceline.csv' % g('raceline_csv'))
+        xy, v = load_raceline(g('raceline_csv'))
+        self.ref = RefPath(xy, v * g('speed_scale'))
+        self.avoid = bool(g('avoid'))
+        self.v_max = float(g('v_max'))
+        self.a_lat = float(g('a_lat_max'))
+        self.ld = dict(ld_min=g('ld_min'), ld_max=g('ld_max'), k_v=g('ld_gain'))
+        self.ld_tight = float(g('ld_tight'))
+        self.rev_speed, self.rev_time = float(g('reverse_speed')), float(g('reverse_time'))
+        self.blocked_since = None
+        self.reverse_until = 0.0
+        self.last_cmd_v = 0.0
+        self.mode = 'GLOBAL'
+        self.clear_since = None
+        self.v_lim_plan = self.v_max
+        self.enter_clear = float(g('avoid_trigger_clearance'))
+        self.pp = PurePursuit(wheelbase=g('wheelbase'), rear_offset=g('rear_offset'),
+                              max_steer=g('max_steer'), kp_lat=g('kp_lat'), kd_lat=g('kd_lat'))
+        self.lp_kwargs = dict(half_length=g('car_half_length'), half_width=g('car_half_width'),
+                              hard_margin=g('hard_margin'), wall_margin=g('wall_hard_margin'),
+                              want_clear=g('want_clearance'),
+                              offsets=np.arange(-g('max_offset'), g('max_offset') + 1e-6, 0.05),
+                              horizon=g('horizon'), v_max=self.v_max, v_tight=g('v_tight'),
+                              kappa_max=0.98 * math.tan(g('max_steer')) / g('wheelbase'))
+        self.wall_margin = g('wall_margin')
+        self.mem_time = g('obstacle_memory')
+        self.started = bool(g('autostart'))
+        self.lost_offset = float(g('lost_offset'))
+        self.scan_raw = None
+        self.lidar_mode_since = None
+        self.recover_since = None
+        self.ready_logged = False
+        self.debug_file = None
+        if g('debug_log'):
+            try:
+                self.debug_file = open(g('debug_log'), 'w')
+            except OSError:
+                self.get_logger().warn('cannot write debug log: ' + g('debug_log'))
+        self.map_frame, self.base_frame = g('map_frame'), g('base_frame')
+        self.ctrl_dt = 1.0 / g('control_rate')
+        self.plan_dt = 1.0 / g('plan_rate')
+
+        self.static_map = None
+        self.live_pts = None
+        self.mem = None
+        self.lp = None
+        self.v_meas = 0.0
+        self.hint = None
+        self.local_path = None
+        self.v_lim = self.v_max
+        self.status = 'waiting'
+        self.last_plan = 0.0
+        self.last_pose_ok = 0.0
+        self.prev_i = None
+        self.s_prog = 0.0
+        self.lap_start = None
+        self.laps = 0
+
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+        map_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                             reliability=ReliabilityPolicy.RELIABLE)
+        self.create_subscription(OccupancyGrid, '/map', self.on_map, map_qos)
+        self.create_subscription(LaserScan, '/scan', self.on_scan, qos_profile_sensor_data)
+        self.create_subscription(Odometry, '/odom', self.on_odom, 10)
+        self.create_subscription(Bool, '/race_start', self.on_start, 10)
+        self.cmd_pub = self.create_publisher(Twist, g('cmd_topic'), 10)
+        self.local_pub = self.create_publisher(Path, '/local_path', 1)
+        self.la_pub = self.create_publisher(Marker, '/lookahead_marker', 1)
+        self.obs_pub = self.create_publisher(Marker, '/obstacle_points', 1)
+        self.status_pub = self.create_publisher(String, '/racer_status', 1)
+        self.create_timer(self.ctrl_dt, self.control)
+        # also publish the global path for RViz (/global_path)
+        self.gpath_pub = self.create_publisher(Path, '/global_path', map_qos)
+        self.gpath_msg = Path()
+        self.gpath_msg.header.frame_id = self.map_frame
+        for px, py, pyaw in zip(self.ref.x[::2], self.ref.y[::2], self.ref.yaw[::2]):
+            ps = PoseStamped()
+            ps.header.frame_id = self.map_frame
+            ps.pose.position.x, ps.pose.position.y = float(px), float(py)
+            ps.pose.orientation.z, ps.pose.orientation.w = math.sin(pyaw / 2), math.cos(pyaw / 2)
+            self.gpath_msg.poses.append(ps)
+        self.create_timer(1.0, self.publish_gpath)
+        self.get_logger().info('racer: avoid=%s, raceline %.2f m, waiting for /map and TF %s->%s'
+                               % (self.avoid, self.ref.length, self.map_frame, self.base_frame))
+
+    # ------------------------------------------------------------------ inputs
+    def on_map(self, msg):
+        info = msg.info
+        data = np.array(msg.data, dtype=np.int16).reshape(info.height, info.width)
+        occ = data >= 65
+        free = (data >= 0) & (data <= 25)   # known free (inside the track); -1 = unknown
+        self.static_map = StaticMap(occ, info.resolution, info.origin.position.x, info.origin.position.y,
+                                    free=free)
+        self.mem = ObstacleMemory(self.static_map, wall_margin=self.wall_margin, keep_time=self.mem_time)
+        self.lp = LocalPlanner(self.ref, self.static_map, **self.lp_kwargs)
+        self.get_logger().info('map received: %dx%d @ %.3f m' % (info.width, info.height, info.resolution))
+
+    def on_start(self, msg):
+        if msg.data and not self.started:
+            self.started = True
+            self.prev_i = None  # lap timer starts now
+            self.s_prog = 0.0
+            self.get_logger().info('GO! (lap timer started)')
+        elif not msg.data and self.started:
+            self.started = False
+            self.get_logger().info('STOP received')
+
+    def on_odom(self, msg):
+        # The Gazebo ackermann plugin reports twist in the WORLD frame (vx, vy), not the body frame.
+        # Project onto the heading -> correct signed forward speed in any driving direction
+        # (also correct if a driver reports body-frame twist: vy ~ 0, yaw-projection still fine).
+        t = msg.twist.twist.linear
+        q = msg.pose.pose.orientation
+        yaw = yaw_of(q)
+        v_world = t.x * math.cos(yaw) + t.y * math.sin(yaw)
+        v_body = t.x
+        # body-frame publishers: |v_body| matches speed; world-frame ones: projection does.
+        speed = math.hypot(t.x, t.y)
+        self.v_meas = v_world if abs(abs(v_world) - speed) < abs(abs(v_body) - speed) + 1e-6 else v_body
+
+    def lookup(self, target, source, stamp=None):
+        try:
+            t = self.tf_buffer.lookup_transform(target, source, stamp if stamp is not None else Time())
+        except Exception:
+            if stamp is None:
+                return None
+            try:
+                t = self.tf_buffer.lookup_transform(target, source, Time())
+            except Exception:
+                return None
+        tr = t.transform
+        return tr.translation.x, tr.translation.y, yaw_of(tr.rotation)
+
+    def on_scan(self, msg):
+        n = len(msg.ranges)
+        self.scan_raw = (np.asarray(msg.ranges, dtype=float),
+                         msg.angle_min + msg.angle_increment * np.arange(n))
+        if self.mem is None or not self.avoid:
+            return
+        pose = self.lookup(self.map_frame, msg.header.frame_id, Time.from_msg(msg.header.stamp))
+        if pose is None:
+            return
+        n = len(msg.ranges)
+        ang = msg.angle_min + msg.angle_increment * np.arange(n)
+        r = np.asarray(msg.ranges, dtype=float)
+        now = self.get_clock().now().nanoseconds * 1e-9
+        self.mem.add_scan(now, r, ang, pose)
+        # every valid LiDAR point (walls + obstacles) in map frame: real walls for collision checks,
+        # so a slightly warped SLAM map cannot make a real gap look closed
+        ok = np.isfinite(r) & (r > 0.15) & (r < 5.0)
+        lx, ly, lyaw = pose
+        self.live_pts = np.c_[lx + r[ok] * np.cos(lyaw + ang[ok]), ly + r[ok] * np.sin(lyaw + ang[ok])]
+
+    # ----------------------------------------------------------------- control
+    def stop(self, why):
+        self.cmd_pub.publish(Twist())
+        if self.status != why:
+            self.get_logger().warn('stop: ' + why)
+        self.status = why
+
+    def control(self):
+        if self.static_map is None:
+            return self.stop('waiting for /map (map_server running?)')
+        pose = self.lookup(self.map_frame, self.base_frame)
+        now = self.get_clock().now().nanoseconds * 1e-9
+        if not self.started:
+            if pose is not None and not self.ready_logged:
+                self.ready_logged = True
+                self.get_logger().info('READY  ->  start with:  ros2 run limo_racing go')
+            self.cmd_pub.publish(Twist())
+            self.status = 'READY' if pose is not None else 'waiting for localization'
+            return
+        if pose is None and self.mode != 'LIDAR' and self.hint is None:
+            return self.stop('waiting for TF map->base_link (localization not running?)')
+        if pose is not None:
+            x, y, yaw = pose
+            i, d = self.ref.project(x, y, self.hint)
+            self.hint = i
+            head_err = abs(wrap(yaw - self.ref.yaw[i]))
+            if self.mode == 'AVOID' and self.local_path is not None:
+                # while avoiding, being far from the raceline is intended: compare with the local path
+                dev = float(np.min(np.hypot(self.local_path[:, 0] - x, self.local_path[:, 1] - y)))
+                lost = dev > 0.45 or abs(d) > 1.2
+            else:
+                lost = abs(d) > self.lost_offset or head_err > 1.2
+        else:
+            lost = True
+
+        # ---------------- auxiliary LiDAR-only driving (localization unreliable) ----------------
+        if self.mode != 'LIDAR' and lost:
+            self.mode = 'LIDAR'
+            self.recover_since = None
+            self.get_logger().warn('localization unreliable (%s) -> LIDAR fallback'
+                                   % ('offset %.2f m' % d if pose is not None else 'no TF'))
+        if self.mode == 'LIDAR':
+            good = pose is not None and abs(d) < 0.3 and head_err < 0.5
+            if good:
+                if self.recover_since is None:
+                    self.recover_since = now
+                elif now - self.recover_since > 0.5:
+                    self.mode = 'GLOBAL'
+                    self.local_path = None
+                    self.get_logger().info('localization recovered -> GLOBAL')
+            else:
+                self.recover_since = None
+            if self.mode == 'LIDAR':
+                if self.scan_raw is None:
+                    return self.stop('LIDAR fallback: no /scan')
+                v, kappa, _ = gap_follow(*self.scan_raw)
+                cmd = Twist()
+                cmd.linear.x = float(v)
+                cmd.angular.z = float(v * kappa)
+                self.cmd_pub.publish(cmd)
+                self.last_cmd_v = float(v)
+                self.status = 'LIDAR'
+                if pose is not None:
+                    self.lap_timer(i, now)
+                s_ = String()
+                s_.data = 'LIDAR (aux) v=%.2f kappa=%.2f' % (v, kappa)
+                self.status_pub.publish(s_)
+                return
+
+        # ---------------- Obstacle detector + Local path planner ----------------
+        # mode GLOBAL: follow the global raceline.
+        # mode AVOID : an obstacle is close to the global path ahead -> follow the local path.
+        L = None
+        self.v_lim = self.v_max
+        if self.avoid and self.lp is not None:
+            if now - self.last_plan >= self.plan_dt or self.local_path is None or now < self.last_plan:
+                self.last_plan = now
+                obs = self.mem.points()
+                self.local_path, self.v_lim_plan, _ = self.lp.plan(x, y, yaw, self.v_meas, obs, self.live_pts)
+                L = self.lp.last
+                # obstacle near the global path, or the global path would touch a REAL wall
+                # (LiDAR) because the SLAM map is slightly warped -> follow a local path
+                obstacle_on_global = (L['ref_clear'] < self.enter_clear) or (L['ref_wall'] < 0.0)
+                if self.mode == 'GLOBAL' and obstacle_on_global:
+                    self.mode = 'AVOID'
+                    self.clear_since = None
+                    self.get_logger().info('obstacle on global path at (%.2f, %.2f) -> AVOID' % (x, y))
+                elif self.mode == 'AVOID':
+                    rejoined = (not obstacle_on_global) and abs(d) < 0.12 and abs(L['offset']) < 1e-6
+                    if rejoined:
+                        if self.clear_since is None:
+                            self.clear_since = now
+                        elif now - self.clear_since > 0.4:
+                            self.mode = 'GLOBAL'
+                            self.get_logger().info('back on global path at (%.2f, %.2f) -> GLOBAL' % (x, y))
+                    else:
+                        self.clear_since = None
+                self.publish_debug(obs)
+                if self.debug_file:
+                    self.write_debug(now, x, y, yaw, obs)
+            L = self.lp.last
+            if self.mode == 'AVOID':
+                self.v_lim = self.v_lim_plan
+        if self.mode == 'AVOID':
+            path, closed = self.local_path, False
+        else:
+            path, closed = self.ref.xy, True
+
+        # recovery: stuck in front of something -> back up straight, then re-plan
+        if now < self.reverse_until:
+            cmd = Twist()
+            cmd.linear.x = -self.rev_speed
+            self.cmd_pub.publish(cmd)
+            self.status = 'REVERSE'
+            return
+        pushing = self.last_cmd_v > 0.15 and abs(self.v_meas) < 0.03   # driving into something
+        if (self.mode == 'AVOID' and L and L['status'] == 'blocked' and L['free_len'] < 0.6
+                and abs(self.v_meas) < 0.1) or pushing:
+            if self.blocked_since is None:
+                self.blocked_since = now
+            elif now - self.blocked_since > (1.5 if pushing else 1.0):
+                self.get_logger().warn('%s at (%.2f, %.2f) -> reversing %.1f s (v_odom=%.2f)' % ('STUCK (commanded but not moving)' if pushing else 'path blocked', x, y, self.rev_time, self.v_meas))
+                self.reverse_until = now + self.rev_time
+                self.blocked_since = None
+        else:
+            self.blocked_since = None
+
+        # lookahead point
+        ld = lookahead_distance(max(self.v_meas, 0.3), **self.ld)
+        if self.mode == 'AVOID' and L and (L['clearance'] < 0.12 or abs(L['offset']) > 0.2):
+            ld = min(ld, self.ld_tight)
+        rx, ry = self.pp.rear_axle(x, y, yaw)
+        if closed:
+            ri, _ = self.ref.project(rx, ry, i)
+            target, _ = lookahead_point(self.ref.xy, ri, rx, ry, ld, closed=True)
+        else:
+            k0 = int(np.argmin(np.hypot(path[:, 0] - rx, path[:, 1] - ry)))
+            target, _ = lookahead_point(path, k0, rx, ry, ld, closed=False)
+
+        # pure pursuit
+        kappa = self.pp.curvature(x, y, yaw, target, lat_err=d, dt=self.ctrl_dt)
+        v_curv = math.sqrt(self.a_lat / max(abs(kappa), 1e-3))
+        v = min(self.ref.v[i], self.v_lim, v_curv, self.v_max)
+        cmd = Twist()
+        cmd.linear.x = float(v)
+        cmd.angular.z = float(v * kappa)
+        self.cmd_pub.publish(cmd)
+        self.last_cmd_v = float(v)
+        self.publish_lookahead(target)
+        self.lap_timer(i, now)
+        self.status = self.mode + (' (' + L['status'] + ')' if self.mode == 'AVOID' and L else '')
+        s = String()
+        s.data = '%s v=%.2f kappa=%.2f offset=%.2f' % (
+            self.status, v, kappa, L['offset'] if (self.mode == 'AVOID' and L) else 0.0)
+        self.status_pub.publish(s)
+
+    def publish_gpath(self):
+        self.gpath_msg.header.stamp = self.get_clock().now().to_msg()
+        self.gpath_pub.publish(self.gpath_msg)
+
+    def lap_timer(self, i, now):
+        if self.prev_i is not None:
+            di = (i - self.prev_i) % self.ref.n
+            if di > self.ref.n // 2:
+                di -= self.ref.n
+            self.s_prog += di * self.ref.ds
+        else:
+            self.lap_start = now
+        self.prev_i = i
+        if self.s_prog >= self.ref.length:
+            self.s_prog -= self.ref.length
+            self.laps += 1
+            self.get_logger().info('LAP %d: %.2f s' % (self.laps, now - self.lap_start))
+            self.lap_start = now
+
+    # ----------------------------------------------------------------- debug
+    def write_debug(self, now, x, y, yaw, obs):
+        import json
+        L = self.lp.last
+        near = lambda P, r: [] if P is None or len(P) == 0 else \
+            np.round(P[np.hypot(P[:, 0] - x, P[:, 1] - y) < r][::2], 3).tolist()
+        rec = dict(t=round(now, 3), x=round(x, 3), y=round(y, 3), yaw=round(yaw, 3),
+                   v=round(self.v_meas, 3), mode=self.mode, status=L['status'], offset=L['offset'],
+                   clear=round(L['clearance'], 3), ref_clear=round(L['ref_clear'], 3),
+                   ref_wall=round(L['ref_wall'], 3), free_len=L['free_len'], n_ok=L['n_ok'],
+                   obs=near(obs, 3.5), live=near(self.live_pts, 2.5),
+                   path=np.round(self.local_path[::3], 3).tolist())
+        self.debug_file.write(json.dumps(rec) + '\n')
+        self.debug_file.flush()
+
+    def publish_lookahead(self, p):
+        m = Marker()
+        m.header.frame_id = self.map_frame
+        m.header.stamp = self.get_clock().now().to_msg()
+        m.ns, m.id, m.type, m.action = 'lookahead', 0, Marker.SPHERE, Marker.ADD
+        m.pose.position.x, m.pose.position.y = float(p[0]), float(p[1])
+        m.pose.orientation.w = 1.0
+        m.scale.x = m.scale.y = m.scale.z = 0.15
+        m.color.r, m.color.a = 1.0, 1.0
+        self.la_pub.publish(m)
+
+    def publish_debug(self, obs):
+        stamp = self.get_clock().now().to_msg()
+        if self.local_path is not None:
+            pm = Path()  # empty path in GLOBAL mode (RViz clears it)
+            pm.header.frame_id = self.map_frame
+            pm.header.stamp = stamp
+            for x, y in (self.local_path if self.mode == 'AVOID' else []):
+                ps = PoseStamped()
+                ps.header = pm.header
+                ps.pose.position.x, ps.pose.position.y = float(x), float(y)
+                ps.pose.orientation.w = 1.0
+                pm.poses.append(ps)
+            self.local_pub.publish(pm)
+        m = Marker()
+        m.header.frame_id = self.map_frame
+        m.header.stamp = stamp
+        m.ns, m.id, m.type, m.action = 'obstacles', 0, Marker.POINTS, Marker.ADD
+        m.pose.orientation.w = 1.0
+        m.scale.x = m.scale.y = 0.05
+        m.color.r, m.color.g, m.color.a = 1.0, 0.5, 1.0
+        for x, y in obs[::2]:
+            m.points.append(Point(x=float(x), y=float(y), z=0.1))
+        self.obs_pub.publish(m)
+
+
+def main():
+    rclpy.init()
+    node = Racer()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            node.cmd_pub.publish(Twist())
+        except Exception:
+            pass
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()
