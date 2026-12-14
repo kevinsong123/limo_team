@@ -41,14 +41,14 @@ WS = workspace()
 
 # Real LIMO Pro defaults (export LIMO_REAL=1). Gazebo keeps the original values.
 D = dict(v_max=0.8, a_lat_max=2.0, reverse_speed=0.3, reverse_time=1.5, wheelbase=0.24,
-         rear_offset=0.12, v_tight=0.55, ld_min=0.45, ld_tight=0.5, max_steer=0.42, steer_gain=1.0, bumper=0.0)
+         rear_offset=0.12, v_tight=0.55, ld_min=0.45, ld_tight=0.5, max_steer=0.42, steer_gain=1.0, bumper=0.0, wall_margin=0.33)
 if REAL:
     # tuned on the real LIMO Pro (2026-12-14): faster, sharper steering for avoidance.
     # max_steer 0.48 rad ~ LIMO Ackermann inner-wheel limit; steer_gain compensates understeer.
     # v_max 1.0 = LIMO top speed on straights; obstacles ahead slow it down (obs_slow_dist).
     D.update(v_max=1.0, a_lat_max=1.5, reverse_speed=0.15, reverse_time=1.5, wheelbase=0.20,
              rear_offset=0.10, v_tight=0.3, ld_min=0.3, ld_tight=0.3, max_steer=0.48, steer_gain=1.6,
-             bumper=0.07)  # front bumper sticks out 7 cm, same width as the car
+             bumper=0.07, wall_margin=0.22)  # front bumper sticks out 7 cm, same width as the car
 
 
 def yaw_of(q):
@@ -84,6 +84,9 @@ class Racer(Node):
         # local planner
         P('car_half_length', 0.17)
         P('car_half_width', 0.155)
+        P('accel', 1.2)           # 가속 제한 [m/s^2] (부드럽게 출발/가속)
+        P('decel', 2.5)           # 감속 제한 [m/s^2]
+        P('steer_smooth', 0.3)    # 조향 저역통과 (0=그대로, 클수록 부드럽지만 늦게 꺾임)
         P('obs_slow_dist', 1.6)   # 진행 방향 이 거리 안에 장애물(지도에 없는 것, 상대 차 포함) -> 감속 [m]
         P('obs_near_speed', 0.35) # 장애물 바로 앞(obs_stop_dist)에서의 속도 [m/s]
         P('obs_stop_dist', 0.15)  # 범퍼 앞 이 거리 이내면 obs_near_speed 까지 감속 [m]
@@ -92,10 +95,11 @@ class Racer(Node):
         P('wall_hard_margin', 0.03)  # 벽과 이보다 가까우면 충돌로 판단 [m]
         P('want_clearance', 0.15)  # 장애물과 이만큼은 떨어지고 싶다 [m]
         P('max_offset', 0.8)       # 레이싱 라인에서 최대 횡 오프셋 [m]
-        P('horizon', 3.0)          # 후보 경로 길이 [m]
+        P('horizon', 3.5)          # 후보 경로 길이 [m] (길수록 장애물을 일찍 보고 일찍 피함)
+        P('offset_step', 0.1)      # 회피 후보 간격 [m] (0.1: 리모 CPU에서 계산 2.5배 빠름)
         P('v_tight', D['v_tight'])         # 좁은 틈 통과 속도 [m/s]
-        P('avoid_trigger_clearance', 0.15)  # global path가 장애물에 이만큼 가까워지면 AVOID [m]
-        P('wall_margin', 0.33)     # 지도 벽에서 이 거리 이내 LiDAR 점은 벽으로 간주 [m]
+        P('avoid_trigger_clearance', 0.25)  # global path가 장애물에 이만큼 가까워지면 AVOID [m] (클수록 일찍 피함)
+        P('wall_margin', D['wall_margin'])     # 지도 벽에서 이 거리 이내 LiDAR 점은 벽으로 간주 [m]
         P('obstacle_memory', 1.2)  # 장애물 점 기억 시간 [s] (짧을수록 위치추정 흔들림에 덜 번짐)
         P('debug_log', os.path.join(WS, 'racer_debug.jsonl'))        # 경로를 주면 플래너 상태를 JSON 줄로 기록 (문제 분석용)
         P('autostart', False)       # False: wait for `ros2 run limo_racing go` (/race_start)
@@ -121,6 +125,8 @@ class Racer(Node):
         self.steer_gain = float(g('steer_gain'))
         self.obs_slow, self.obs_near_v, self.obs_stop = g('obs_slow_dist'), g('obs_near_speed'), g('obs_stop_dist')
         self.obs_ahead = 9.0
+        self.accel, self.decel, self.steer_a = g('accel'), g('decel'), g('steer_smooth')
+        self.v_cmd, self.w_cmd = 0.0, 0.0
         self.rev_speed, self.rev_time = float(g('reverse_speed')), float(g('reverse_time'))
         self.blocked_since = None
         self.reverse_until = 0.0
@@ -136,10 +142,10 @@ class Racer(Node):
         self.fp_c = self.bumper / 2.0                            # footprint centre ahead of base_link
         self.fp_hw = g('car_half_width')
         self.laser_in_base = None
-        self.lp_kwargs = dict(trans_lengths=(0.5, 0.8, 1.2, 1.7), half_length=self.fp_hl, half_width=g('car_half_width'), base_to_center=self.fp_c,
+        self.lp_kwargs = dict(trans_lengths=(0.6, 1.0, 1.5), half_length=self.fp_hl, half_width=g('car_half_width'), base_to_center=self.fp_c,
                               hard_margin=g('hard_margin'), wall_margin=g('wall_hard_margin'),
                               want_clear=g('want_clearance'),
-                              offsets=np.arange(-g('max_offset'), g('max_offset') + 1e-6, 0.05),
+                              offsets=np.arange(-g('max_offset'), g('max_offset') + 1e-6, g('offset_step')),
                               horizon=g('horizon'), v_max=self.v_max, v_tight=g('v_tight'),
                               kappa_max=0.98 * math.tan(g('max_steer')) / g('wheelbase'))
         self.wall_margin = g('wall_margin')
@@ -239,6 +245,7 @@ class Racer(Node):
             self.recover_since = None
             self.lost_since = None
             self.last_cmd_v = 0.0
+            self.v_cmd, self.w_cmd = 0.0, 0.0
             if not self.ever_started:
                 self.ever_started = True
                 self.prev_i = None  # lap timer starts now
@@ -302,7 +309,8 @@ class Racer(Node):
         dx, dy = pts[:, 0] - x, pts[:, 1] - y
         fx = c * dx + s_ * dy - (self.fp_c + self.fp_hl)      # distance in front of the bumper
         fy = -s_ * dx + c * dy
-        m = (fx > -0.05) & (np.abs(fy) < self.fp_hw + 0.12)
+        side = 0.03 if self.mode == 'AVOID' else 0.12
+        m = (fx > -0.05) & (np.abs(fy) < self.fp_hw + side)
         if not m.any():
             return self.v_max
         d = float(fx[m].min())
@@ -509,6 +517,7 @@ class Racer(Node):
             cmd.linear.x = -self.rev_speed
             self.cmd_pub.publish(cmd)
             self.status = 'REVERSE'
+            self.v_cmd = 0.0
             return
         pushing = self.last_cmd_v > 0.15 and abs(self.v_meas) < 0.03   # driving into something
         if (self.mode == 'AVOID' and L and L['status'] == 'blocked' and L['free_len'] < 0.6
@@ -525,7 +534,7 @@ class Racer(Node):
         # lookahead point
         ld = lookahead_distance(max(self.v_meas, 0.3), **self.ld)
         if self.mode == 'AVOID' and L and (L['clearance'] < 0.12 or abs(L['offset']) > 0.2):
-            ld = min(ld, self.ld_tight)
+            ld = min(ld, self.ld_tight + 0.3 * max(self.v_meas, 0.0))
         rx, ry = self.pp.rear_axle(x, y, yaw)
         if closed:
             ri, _ = self.ref.project(rx, ry, i)
@@ -538,9 +547,16 @@ class Racer(Node):
         kappa = self.pp.curvature(x, y, yaw, target, lat_err=d, dt=self.ctrl_dt)
         v_curv = math.sqrt(self.a_lat / max(abs(kappa), 1e-3))
         v = min(self.ref.v[i], self.v_lim, v_curv, self.v_max, self.obstacle_speed(x, y, yaw))
+        # smooth: rate-limit speed, low-pass steering -> no jerky stop/go or twitching
+        dv = v - self.v_cmd
+        self.v_cmd += float(np.clip(dv, -self.decel * self.ctrl_dt, self.accel * self.ctrl_dt))
+        self.v_cmd = max(self.v_cmd, 0.0)
+        kappa_s = (1.0 - self.steer_a) * kappa + self.steer_a * self.w_cmd
+        self.w_cmd = kappa_s
+        v = self.v_cmd
         cmd = Twist()
         cmd.linear.x = float(v)
-        cmd.angular.z = float(v * kappa * self.steer_gain)
+        cmd.angular.z = float(v * kappa_s * self.steer_gain)
         self.cmd_pub.publish(cmd)
         self.last_cmd_v = float(v)
         self.publish_lookahead(target)

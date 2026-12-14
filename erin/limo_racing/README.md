@@ -72,6 +72,12 @@ ros2 run limo_racing go         # T4 출발 / ros2 run limo_racing go stop
 ```
 팀 패키지(limo_racing_v0_16_2_pro)와 패키지 이름이 같으므로 같은 터미널에서 두 install을 함께 source하지 말 것.
 
+## v9: 부드럽고 빠른 회피
+- 회피 계산 2.5배 가볍게 (후보 간격 10 cm, 전환 길이 0.6/1.0/1.5 m) -> 리모 CPU에서 제어 끊김 감소
+- 일찍 피하기: horizon 3.5 m, avoid_trigger_clearance 0.25 m, wall_margin 0.22 m(벽 근처 장애물도 인식)
+- 부드럽게: 가속 1.2 / 감속 2.5 m/s^2 제한, 조향 저역통과(steer_smooth 0.3), 회피 중 lookahead 0.3+0.3v
+- 회피 중에는 옆으로 지나가는 장애물 때문에 감속하지 않음(통로 폭 축소)
+
 ## v8: 직진 최고속 + 장애물 감속 + 날카로운 조향
 - v_max 1.0 (LIMO 최고속). 진행 방향(범퍼 앞, 차폭+12 cm 통로)에 지도에 없는 장애물/상대 차가
   1.6 m 안에 들어오면 선형 감속 -> 0.15 m 이내 0.35 m/s  (obs_slow_dist, obs_near_speed, obs_stop_dist)
