@@ -72,6 +72,18 @@ ros2 run limo_racing go         # T4 출발 / ros2 run limo_racing go stop
 ```
 팀 패키지(limo_racing_v0_16_2_pro)와 패키지 이름이 같으므로 같은 터미널에서 두 install을 함께 source하지 말 것.
 
+## v8: 직진 최고속 + 장애물 감속 + 날카로운 조향
+- v_max 1.0 (LIMO 최고속). 진행 방향(범퍼 앞, 차폭+12 cm 통로)에 지도에 없는 장애물/상대 차가
+  1.6 m 안에 들어오면 선형 감속 -> 0.15 m 이내 0.35 m/s  (obs_slow_dist, obs_near_speed, obs_stop_dist)
+- 코너: 곡률 기반 감속(a_lat_max 1.5)은 그대로
+- 조향: steer_gain 1.6, lookahead 0.3 m, 회피 전환 길이 0.5 m 후보 추가 (더 급하게 피함)
+
+## 실물 튜닝 (v7, 2026-12-14 LIMO Pro)
+- 속도 v_max 0.5, a_lat_max 1.5, v_tight 0.3 / 조향 max_steer 0.48, steer_gain 1.3 / lookahead 0.35
+- 앞 범퍼 7 cm (차 폭과 동일): 충돌 판정 사각형 = 앞 0.24 m, 뒤 0.17 m, 반폭 0.155 m
+  LiDAR가 범퍼/차체에 맞은 점은 장애물에서 제외 (self filter)
+- 바꾸기: bash exam.sh map.yaml 0.5 steer_gain:=1.5 bumper:=0.07
+
 ## 시험 (Wi-Fi 끈 상태, LIMO 화면 터미널 하나)
 ```
 sudo docker exec -it limo_humble bash

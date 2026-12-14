@@ -41,10 +41,14 @@ WS = workspace()
 
 # Real LIMO Pro defaults (export LIMO_REAL=1). Gazebo keeps the original values.
 D = dict(v_max=0.8, a_lat_max=2.0, reverse_speed=0.3, reverse_time=1.5, wheelbase=0.24,
-         rear_offset=0.12, v_tight=0.55)
+         rear_offset=0.12, v_tight=0.55, ld_min=0.45, ld_tight=0.5, max_steer=0.42, steer_gain=1.0, bumper=0.0)
 if REAL:
-    D.update(v_max=0.3, a_lat_max=1.0, reverse_speed=0.12, reverse_time=2.0, wheelbase=0.20,
-             rear_offset=0.10, v_tight=0.25)
+    # tuned on the real LIMO Pro (2026-12-14): faster, sharper steering for avoidance.
+    # max_steer 0.48 rad ~ LIMO Ackermann inner-wheel limit; steer_gain compensates understeer.
+    # v_max 1.0 = LIMO top speed on straights; obstacles ahead slow it down (obs_slow_dist).
+    D.update(v_max=1.0, a_lat_max=1.5, reverse_speed=0.15, reverse_time=1.5, wheelbase=0.20,
+             rear_offset=0.10, v_tight=0.3, ld_min=0.3, ld_tight=0.3, max_steer=0.48, steer_gain=1.6,
+             bumper=0.07)  # front bumper sticks out 7 cm, same width as the car
 
 
 def yaw_of(q):
@@ -65,20 +69,25 @@ class Racer(Node):
         P('v_max', D['v_max'])            # 최고 속도 [m/s] (1.0까지 가능: -p v_max:=1.0)
         P('speed_scale', 1.0)      # 레이싱 라인 속도 프로파일 배율
         P('a_lat_max', D['a_lat_max'])        # 횡가속 제한 -> 곡률 기반 감속 [m/s^2]
-        P('ld_min', 0.45)          # lookahead 최소 [m]
+        P('ld_min', D['ld_min'])   # lookahead 최소 [m]
         P('ld_max', 1.2)           # lookahead 최대 [m]
         P('ld_gain', 0.6)          # lookahead = ld_min + ld_gain * v
-        P('ld_tight', 0.5)         # 좁은 틈/회피 중 lookahead [m] (짧을수록 경로를 바짝 따라감)
+        P('ld_tight', D['ld_tight'])  # 좁은 틈/회피 중 lookahead [m] (짧을수록 경로를 바짝 따라감)
         P('reverse_speed', D['reverse_speed'])    # 막혔을 때 후진 속도 [m/s]
         P('reverse_time', D['reverse_time'])     # 후진 시간 [s]
         P('kp_lat', 0.0)           # 횡오차 P 보정 (곡률 단위, 0 = 순수 pure pursuit)
         P('kd_lat', 0.0)           # 횡오차 D 보정
         P('wheelbase', D['wheelbase'])
         P('rear_offset', D['rear_offset'])     # base_link -> 뒷바퀴축 거리
-        P('max_steer', 0.42)
+        P('max_steer', D['max_steer'])
+        P('steer_gain', D['steer_gain'])  # 실제 회전이 명령보다 작을 때 보정 배율
         # local planner
         P('car_half_length', 0.17)
         P('car_half_width', 0.155)
+        P('obs_slow_dist', 1.6)   # 진행 방향 이 거리 안에 장애물(지도에 없는 것, 상대 차 포함) -> 감속 [m]
+        P('obs_near_speed', 0.35) # 장애물 바로 앞(obs_stop_dist)에서의 속도 [m/s]
+        P('obs_stop_dist', 0.15)  # 범퍼 앞 이 거리 이내면 obs_near_speed 까지 감속 [m]
+        P('bumper', D['bumper'])   # 앞 범퍼 돌출 길이 [m] (차 폭과 같음): 충돌 판정 사각형을 앞으로만 늘림
         P('hard_margin', 0.02)     # 장애물과 이보다 가까우면 충돌로 판단 [m]
         P('wall_hard_margin', 0.03)  # 벽과 이보다 가까우면 충돌로 판단 [m]
         P('want_clearance', 0.15)  # 장애물과 이만큼은 떨어지고 싶다 [m]
@@ -109,6 +118,9 @@ class Racer(Node):
         self.a_lat = float(g('a_lat_max'))
         self.ld = dict(ld_min=g('ld_min'), ld_max=g('ld_max'), k_v=g('ld_gain'))
         self.ld_tight = float(g('ld_tight'))
+        self.steer_gain = float(g('steer_gain'))
+        self.obs_slow, self.obs_near_v, self.obs_stop = g('obs_slow_dist'), g('obs_near_speed'), g('obs_stop_dist')
+        self.obs_ahead = 9.0
         self.rev_speed, self.rev_time = float(g('reverse_speed')), float(g('reverse_time'))
         self.blocked_since = None
         self.reverse_until = 0.0
@@ -119,7 +131,12 @@ class Racer(Node):
         self.enter_clear = float(g('avoid_trigger_clearance'))
         self.pp = PurePursuit(wheelbase=g('wheelbase'), rear_offset=g('rear_offset'),
                               max_steer=g('max_steer'), kp_lat=g('kp_lat'), kd_lat=g('kd_lat'))
-        self.lp_kwargs = dict(half_length=g('car_half_length'), half_width=g('car_half_width'),
+        self.bumper = float(g('bumper'))
+        self.fp_hl = g('car_half_length') + self.bumper / 2.0   # footprint half length incl. bumper
+        self.fp_c = self.bumper / 2.0                            # footprint centre ahead of base_link
+        self.fp_hw = g('car_half_width')
+        self.laser_in_base = None
+        self.lp_kwargs = dict(trans_lengths=(0.5, 0.8, 1.2, 1.7), half_length=self.fp_hl, half_width=g('car_half_width'), base_to_center=self.fp_c,
                               hard_margin=g('hard_margin'), wall_margin=g('wall_hard_margin'),
                               want_clear=g('want_clearance'),
                               offsets=np.arange(-g('max_offset'), g('max_offset') + 1e-6, 0.05),
@@ -188,6 +205,10 @@ class Racer(Node):
         self.create_timer(1.0, self.publish_gpath)
         if sys.stdin is not None and sys.stdin.isatty():
             threading.Thread(target=self.keyboard_loop, daemon=True).start()
+        self.get_logger().info('footprint: front %.2f m (bumper %.2f), rear %.2f m, half width %.2f m'
+                               % (self.fp_c + self.fp_hl, self.bumper, self.fp_hl - self.fp_c, self.fp_hw))
+        self.get_logger().info('steer: max_steer=%.2f rad, steer_gain=%.2f, lookahead min=%.2f tight=%.2f'
+                               % (g('max_steer'), self.steer_gain, g('ld_min'), self.ld_tight))
         self.get_logger().info('racer [%s]: avoid=%s, v_max=%.2f, raceline %.2f m, waiting for /map and TF %s->%s'
                                % ('REAL' if REAL else 'SIM', self.avoid, self.v_max, self.ref.length,
                                   self.map_frame, self.base_frame))
@@ -268,18 +289,56 @@ class Racer(Node):
         tr = t.transform
         return tr.translation.x, tr.translation.y, yaw_of(tr.rotation)
 
+    def obstacle_speed(self, x, y, yaw):
+        """Full speed on a clear track; slow down linearly when an obstacle (not a mapped wall:
+        placed obstacles, the other car) is in the corridor ahead of the bumper."""
+        self.obs_ahead = 9.0
+        if self.mem is None:
+            return self.v_max
+        pts = self.mem.points()
+        if not len(pts):
+            return self.v_max
+        c, s_ = math.cos(yaw), math.sin(yaw)
+        dx, dy = pts[:, 0] - x, pts[:, 1] - y
+        fx = c * dx + s_ * dy - (self.fp_c + self.fp_hl)      # distance in front of the bumper
+        fy = -s_ * dx + c * dy
+        m = (fx > -0.05) & (np.abs(fy) < self.fp_hw + 0.12)
+        if not m.any():
+            return self.v_max
+        d = float(fx[m].min())
+        self.obs_ahead = d
+        if d >= self.obs_slow:
+            return self.v_max
+        a = max(0.0, (d - self.obs_stop) / max(self.obs_slow - self.obs_stop, 1e-3))
+        return self.obs_near_v + (self.v_max - self.obs_near_v) * a
+
+    def self_filter(self, r, ang, frame):
+        """LiDAR hits on our own body / bumper -> inf (otherwise the bumper looks like an obstacle)."""
+        if self.laser_in_base is None:
+            self.laser_in_base = self.lookup(self.base_frame, frame)
+            if self.laser_in_base is None:
+                return r
+        bx0, by0, byaw0 = self.laser_in_base
+        bx = bx0 + r * np.cos(byaw0 + ang)
+        by = by0 + r * np.sin(byaw0 + ang)
+        inside = ((np.abs(bx - self.fp_c) < self.fp_hl + 0.02) & (np.abs(by) < self.fp_hw + 0.02)
+                  & np.isfinite(r))
+        if inside.any():
+            r = r.copy()
+            r[inside] = np.inf
+        return r
+
     def on_scan(self, msg):
         n = len(msg.ranges)
-        self.scan_raw = (np.asarray(msg.ranges, dtype=float),
-                         msg.angle_min + msg.angle_increment * np.arange(n))
+        ang0 = msg.angle_min + msg.angle_increment * np.arange(n)
+        r0 = self.self_filter(np.asarray(msg.ranges, dtype=float), ang0, msg.header.frame_id)
+        self.scan_raw = (r0, ang0)
         if self.mem is None or not self.avoid:
             return
         pose = self.lookup(self.map_frame, msg.header.frame_id, Time.from_msg(msg.header.stamp))
         if pose is None:
             return
-        n = len(msg.ranges)
-        ang = msg.angle_min + msg.angle_increment * np.arange(n)
-        r = np.asarray(msg.ranges, dtype=float)
+        ang, r = ang0, r0
         now = self.get_clock().now().nanoseconds * 1e-9
         self.mem.add_scan(now, r, ang, pose)
         # every valid LiDAR point (walls + obstacles) in map frame: real walls for collision checks,
@@ -394,7 +453,7 @@ class Racer(Node):
                 v, kappa, _ = gap_follow(*self.scan_raw)
                 cmd = Twist()
                 cmd.linear.x = float(v)
-                cmd.angular.z = float(v * kappa)
+                cmd.angular.z = float(v * kappa * self.steer_gain)
                 self.cmd_pub.publish(cmd)
                 self.last_cmd_v = float(v)
                 self.status = 'LIDAR'
@@ -478,10 +537,10 @@ class Racer(Node):
         # pure pursuit
         kappa = self.pp.curvature(x, y, yaw, target, lat_err=d, dt=self.ctrl_dt)
         v_curv = math.sqrt(self.a_lat / max(abs(kappa), 1e-3))
-        v = min(self.ref.v[i], self.v_lim, v_curv, self.v_max)
+        v = min(self.ref.v[i], self.v_lim, v_curv, self.v_max, self.obstacle_speed(x, y, yaw))
         cmd = Twist()
         cmd.linear.x = float(v)
-        cmd.angular.z = float(v * kappa)
+        cmd.angular.z = float(v * kappa * self.steer_gain)
         self.cmd_pub.publish(cmd)
         self.last_cmd_v = float(v)
         self.publish_lookahead(target)
