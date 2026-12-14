@@ -12,7 +12,6 @@
 #   LIMO Pro docker (agilex): /home/agilex/Documents/{erin_ws,limo_humble_ws}, limo_bringup limo_start.launch.py
 #   WeGo LIMO (wego, no docker): ~/Documents/erin_ws, ~/wego_ws, wego teleop_launch.py
 # Override without editing:  LIMO_WS=... DRIVER_WS=... BRINGUP="pkg file.launch.py" bash exam.sh map.yaml
-set -u
 MAP_YAML=$(readlink -f "${1:?usage: bash exam.sh <map.yaml> [v_max]}")
 VMAX=${2:-0.3}
 
@@ -22,7 +21,9 @@ if [ -z "${LIMO_WS:-}" ]; then
 fi
 export LIMO_WS
 export ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-30}
-export RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}
+if [ -z "${RMW_IMPLEMENTATION:-}" ] && ls /opt/ros/humble/lib/librmw_cyclonedds_cpp.so >/dev/null 2>&1; then
+  export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+fi
 export DISPLAY=${DISPLAY:-:0}
 if [ -z "${DRIVER_WS:-}" ]; then
   for d in /home/agilex/Documents/limo_humble_ws $HOME/wego_ws /home/wego/wego_ws; do
@@ -33,7 +34,7 @@ fi
 source /opt/ros/humble/setup.bash
 if [ -n "${DRIVER_WS:-}" ]; then source "$DRIVER_WS/install/setup.bash"; echo "driver ws: $DRIVER_WS"; fi
 cd "$LIMO_WS" || exit 1
-source install/setup.bash
+source install/local_setup.bash
 mkdir -p maps logs
 if [ -z "${BRINGUP:-}" ]; then
   if ros2 pkg prefix limo_bringup >/dev/null 2>&1; then BRINGUP="limo_bringup limo_start.launch.py"
