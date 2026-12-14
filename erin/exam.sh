@@ -8,23 +8,39 @@
 #   3) runs racer in this terminal:  RViz 2D Pose Estimate -> READY -> ENTER = GO, s + ENTER = STOP
 #   Ctrl+C stops everything.
 #
-# Paths can be changed without editing:  LIMO_WS=... DRIVER_WS=... bash exam.sh map.yaml
+# Works on both robots (auto-detected):
+#   LIMO Pro docker (agilex): /home/agilex/Documents/{erin_ws,limo_humble_ws}, limo_bringup limo_start.launch.py
+#   WeGo LIMO (wego, no docker): ~/Documents/erin_ws, ~/wego_ws, wego teleop_launch.py
+# Override without editing:  LIMO_WS=... DRIVER_WS=... BRINGUP="pkg file.launch.py" bash exam.sh map.yaml
 set -u
 MAP_YAML=$(readlink -f "${1:?usage: bash exam.sh <map.yaml> [v_max]}")
 VMAX=${2:-0.3}
 
 export LIMO_REAL=1
-export LIMO_WS=${LIMO_WS:-/home/agilex/Documents/erin_ws}
+if [ -z "${LIMO_WS:-}" ]; then
+  if [ -d /home/agilex/Documents/erin_ws ]; then LIMO_WS=/home/agilex/Documents/erin_ws; else LIMO_WS=$HOME/Documents/erin_ws; fi
+fi
+export LIMO_WS
 export ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-30}
 export RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}
 export DISPLAY=${DISPLAY:-:0}
-DRIVER_WS=${DRIVER_WS:-/home/agilex/Documents/limo_humble_ws}
+if [ -z "${DRIVER_WS:-}" ]; then
+  for d in /home/agilex/Documents/limo_humble_ws $HOME/wego_ws /home/wego/wego_ws; do
+    [ -f "$d/install/setup.bash" ] && { DRIVER_WS=$d; break; }
+  done
+fi
 
 source /opt/ros/humble/setup.bash
-source "$DRIVER_WS/install/setup.bash"
+if [ -n "${DRIVER_WS:-}" ]; then source "$DRIVER_WS/install/setup.bash"; echo "driver ws: $DRIVER_WS"; fi
 cd "$LIMO_WS" || exit 1
 source install/setup.bash
 mkdir -p maps logs
+if [ -z "${BRINGUP:-}" ]; then
+  if ros2 pkg prefix limo_bringup >/dev/null 2>&1; then BRINGUP="limo_bringup limo_start.launch.py"
+  elif ros2 pkg prefix wego >/dev/null 2>&1; then BRINGUP="wego teleop_launch.py"
+  else echo "[FAIL] no chassis launch found (set BRINGUP=\"pkg file.launch.py\")"; exit 1; fi
+fi
+echo "chassis launch: $BRINGUP"
 
 # ---------- 1) map + raceline ----------
 IMG=$(grep -E '^image:' "$MAP_YAML" | awk '{print $2}' | tr -d '"'"'")
@@ -53,7 +69,7 @@ if ros2 node list --no-daemon 2>/dev/null | grep -q limo_base; then
 fi
 
 echo "== chassis + LiDAR  (logs/bringup.log) =="
-ros2 launch limo_bringup limo_start.launch.py > logs/bringup.log 2>&1 &
+ros2 launch $BRINGUP > logs/bringup.log 2>&1 &
 PIDS+=($!)
 for i in $(seq 1 30); do
   sleep 1
