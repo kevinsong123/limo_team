@@ -322,6 +322,17 @@ class LocalPlanner:
         self.prev_offset = 0.0
         self.hint = None
         self.last = None  # debug info
+        # side lock: when an obstacle shows up, pick the side with more free space ONCE and keep it
+        # until the obstacle is gone (no left/right flip-flop of the wheels while re-planning)
+        self.side = 0              # +1 = pass on the left (positive offset), -1 = right, 0 = free
+        self.side_widths = (0.0, 0.0)
+        self.no_obs_count = 0
+        self.side_release = 8      # plans without obstacles before the lock is released
+        self.side_penalty = 50.0
+
+    def reset_side(self):
+        self.side = 0
+        self.no_obs_count = 0
 
     # -- candidate generation (Frenet -> xy) --
     def _candidates(self, s0, d0, dd0):
@@ -388,6 +399,11 @@ class LocalPlanner:
         pts = np.asarray(obstacle_pts, float).reshape(-1, 2)
         if len(pts):
             pts = pts[np.hypot(pts[:, 0] - x, pts[:, 1] - y) < R]
+        if len(pts):
+            # ignore obstacles already behind the rear bumper: once passed, they must not block the
+            # rejoin path (that made the planner flip sides right after passing an obstacle)
+            fwd = (pts[:, 0] - x) * math.cos(yaw) + (pts[:, 1] - y) * math.sin(yaw)
+            pts = pts[fwd > -(self.hl - self.c_off) + 0.02]
         has_obs = len(pts) > 0
         cands = self._candidates(s0, d0, dd0)
         DT = np.array([c[0] for c in cands]); LT = np.array([c[1] for c in cands])
@@ -470,6 +486,34 @@ class LocalPlanner:
             hit2 = (clr_o < max(self.hard_margin - self.squeeze, 0.005)) | (clr_w < max(self.wall_hard_margin - self.squeeze, 0.005))
             hit2[:, :2] = False
             tight = (~hit2.any(axis=1)) & (kmax <= self.kappa_max)
+        # ---- side lock (wider gap) ----
+        if has_obs:
+            self.no_obs_count = 0
+        else:
+            self.no_obs_count += 1
+            if self.no_obs_count >= self.side_release:
+                self.side = 0
+        okk = feasible if feasible.any() else tight
+        if has_obs and self.side == 0 and okk.any():
+            wl = cmin[okk & (DT > 0.05)].max() if (okk & (DT > 0.05)).any() else -1.0
+            wr = cmin[okk & (DT < -0.05)].max() if (okk & (DT < -0.05)).any() else -1.0
+            if wl > 0 or wr > 0:
+                if abs(wl - wr) < 0.03:   # about equal -> the cheaper side (smaller detour)
+                    cl = cost[okk & (DT > 0.05)].min() if wl > 0 else np.inf
+                    cr = cost[okk & (DT < -0.05)].min() if wr > 0 else np.inf
+                    self.side = 1 if cl <= cr else -1
+                else:
+                    self.side = 1 if wl > wr else -1
+                self.side_widths = (float(wl), float(wr))
+        if self.side != 0 and okk.any():
+            mine = okk & (DT * self.side > 0.05)
+            other = okk & (DT * self.side < -0.05)
+            if not mine.any() and other.any():
+                # our side got closed (closer look / other car) -> move the lock for good, no flip back
+                self.side = -self.side
+                self.side_widths = self.side_widths[::-1]
+        if self.side != 0:
+            cost = cost + self.side_penalty * (DT * self.side < -0.05)  # other side only if ours is closed
         if feasible.any() or tight.any():
             ok = feasible if feasible.any() else tight
             cost = np.where(ok, cost, np.inf)
@@ -483,13 +527,15 @@ class LocalPlanner:
             status = 'ok' if feasible.any() else 'tight'
         else:
             key = free_len - 0.01 * np.abs(DT)
+            if self.side != 0:
+                key = key + 0.3 * (DT * self.side > 0.05)   # blocked: still keep to our side
             b = int(np.argmax(key))
             v_lim = float(np.clip((free_len[b] - 0.35) * 0.8, 0.0, self.v_tight))
             status = 'blocked'
         ref_ids = np.flatnonzero((np.abs(DT) < 1e-6) & ~RJ)
         ref_clear = float(cmin_o[ref_ids].min()) if len(ref_ids) else 9.0
         ref_wall = float(clr_w[ref_ids][:, 2:].min()) if len(ref_ids) else 9.0
-        self.last = dict(ref_clear=ref_clear, ref_wall=ref_wall, status=status, offset=float(DT[b]), trans=float(LT[b]), clearance=float(cmin[b]),
+        self.last = dict(side=self.side, side_widths=self.side_widths, ref_clear=ref_clear, ref_wall=ref_wall, status=status, offset=float(DT[b]), trans=float(LT[b]), clearance=float(cmin[b]),
                          has_obs=has_obs, free_len=float(free_len[b]), n_ok=int(feasible.sum()),
                          s0=float(s0), d0=float(d0), cands=(X, Y, feasible))
         return np.c_[X[b], Y[b]], v_lim, status

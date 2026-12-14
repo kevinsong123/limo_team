@@ -95,7 +95,7 @@ class Racer(Node):
         P('wall_hard_margin', 0.03)  # 벽과 이보다 가까우면 충돌로 판단 [m]
         P('want_clearance', 0.08)  # 장애물과 이만큼은 떨어지고 싶다 [m]
         P('max_offset', 0.8)       # 레이싱 라인에서 최대 횡 오프셋 [m]
-        P('horizon', 2.0)          # local path 길이 [m] (짧을수록 갑자기 나온 장애물에 빨리 반응)
+        P('horizon', 2.5)          # local path 길이 [m] (짧으면 반응 빠름, 길면 판단이 안정적)
         P('offset_weight', 2.0)    # 레이싱 라인에서 벗어나는 것에 대한 비용 (클수록 작게 돌아 피함)
         P('offset_step', 0.1)      # 회피 후보 간격 [m] (0.1: 리모 CPU에서 계산 2.5배 빠름)
         P('v_tight', D['v_tight'])         # 좁은 틈 통과 속도 [m/s]
@@ -106,7 +106,7 @@ class Racer(Node):
         P('autostart', False)       # False: wait for `ros2 run limo_racing go` (/race_start)
         P('lost_offset', 1.5)      # raceline에서 이만큼 벗어나면 위치추정 이상으로 보고 LiDAR 보조 주행 [m]
         P('control_rate', 20.0)
-        P('plan_rate', 15.0)       # local path 재계산 빈도 [Hz]
+        P('plan_rate', 10.0)       # local path 재계산 빈도 [Hz]
         P('map_frame', 'map')
         P('base_frame', 'base_link')
         P('cmd_topic', '/cmd_vel')
@@ -126,6 +126,7 @@ class Racer(Node):
         self.steer_gain = float(g('steer_gain'))
         self.obs_slow, self.obs_near_v, self.obs_stop = g('obs_slow_dist'), g('obs_near_speed'), g('obs_stop_dist')
         self.obs_ahead = 9.0
+        self.last_side = 0
         self.accel, self.decel, self.steer_a = g('accel'), g('decel'), g('steer_smooth')
         self.v_cmd, self.w_cmd = 0.0, 0.0
         self.rev_speed, self.rev_time = float(g('reverse_speed')), float(g('reverse_time'))
@@ -484,6 +485,12 @@ class Racer(Node):
                 obs = self.mem.points()
                 self.local_path, self.v_lim_plan, _ = self.lp.plan(x, y, yaw, self.v_meas, obs, self.live_pts)
                 L = self.lp.last
+                if L.get('side', 0) != self.last_side:
+                    if L.get('side', 0) != 0:
+                        wl, wr = L['side_widths']
+                        self.get_logger().info('obstacle ahead -> pass on the %s (free: left %.2f m, right %.2f m)'
+                                               % ('LEFT' if L['side'] > 0 else 'RIGHT', wl, wr))
+                    self.last_side = L.get('side', 0)
                 # obstacle near the global path, or the global path would touch a REAL wall
                 # (LiDAR) because the SLAM map is slightly warped -> follow a local path
                 obstacle_on_global = (L['ref_clear'] < self.enter_clear) or (L['ref_wall'] < 0.0)
@@ -498,6 +505,7 @@ class Racer(Node):
                             self.clear_since = now
                         elif now - self.clear_since > 0.4:
                             self.mode = 'GLOBAL'
+                            self.lp.reset_side()
                             self.get_logger().info('back on global path at (%.2f, %.2f) -> GLOBAL' % (x, y))
                     else:
                         self.clear_since = None

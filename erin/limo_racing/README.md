@@ -72,6 +72,15 @@ ros2 run limo_racing go         # T4 출발 / ros2 run limo_racing go stop
 ```
 팀 패키지(limo_racing_v0_16_2_pro)와 패키지 이름이 같으므로 같은 터미널에서 두 install을 함께 source하지 말 것.
 
+## v12: 넓은 쪽 선택 + 방향 고정 (바퀴 좌우 흔들림 감소)
+- 장애물을 처음 보면 왼쪽/오른쪽 후보 중 여유 공간(벽+장애물까지 최소 거리)이 큰 쪽을 골라 고정.
+  비슷하면(3 cm 이내) 덜 돌아가는 쪽. 고른 쪽이 막히면 반대쪽으로 옮겨 다시 고정(되돌아가지 않음).
+  장애물이 안 보인 지 8번 계획(0.8 s) 지나거나 GLOBAL 복귀하면 해제.
+- 차 뒤(뒤 범퍼보다 뒤)의 장애물은 무시 -> 지나간 장애물 때문에 복귀 경로가 막혀 방향이 뒤집히던 문제 해결
+- horizon 2.5 m, plan_rate 10 Hz
+- 시뮬레이션(207회, 3 cm LiDAR 노이즈): 통과한 경우 좌우 전환 38 -> 12, 장애물 접촉 0
+- 로그: "obstacle ahead -> pass on the LEFT (free: left 0.31 m, right 0.30 m)"
+
 ## v11: 짧은 local path (동적 장애물 대응)
 - horizon 3.5 -> 2.0 m, 회피 전환 길이 0.5/0.8/1.2 m, 복귀 0.8 m
 - plan_rate 10 -> 15 Hz, obstacle_memory 1.2 -> 0.5 s (움직이는 장애물 잔상 빨리 사라짐)
