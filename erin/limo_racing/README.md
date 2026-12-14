@@ -72,6 +72,14 @@ ros2 run limo_racing go         # T4 출발 / ros2 run limo_racing go stop
 ```
 팀 패키지(limo_racing_v0_16_2_pro)와 패키지 이름이 같으므로 같은 터미널에서 두 install을 함께 source하지 말 것.
 
+## 시험 (Wi-Fi 끈 상태, LIMO 화면 터미널 하나)
+```
+sudo docker exec -it limo_humble bash
+bash /home/agilex/Documents/erin_ws/exam.sh <제공된 map.yaml> 0.3
+```
+맵 복사 -> raceline -> 차체/LiDAR -> AMCL -> RViz 자동. RViz 2D Pose Estimate -> READY -> 출발 구호에 ENTER.
+s + ENTER = 정지, ENTER = 재출발, Ctrl+C = 전부 종료. 로그: erin_ws/logs/
+
 ## 실물 자동 복구 (v4)
 - 출발 전(READY 전): 로봇이 raceline 반대 방향을 보고 있으면 raceline 방향을 자동으로 뒤집음
 - 벽에 박혀 안 움직임(명령 > 0, 속도 ~0, 1.5 s): 후진 후 재계획 (GLOBAL/AVOID/LIDAR 모든 모드)

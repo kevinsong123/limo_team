@@ -14,6 +14,8 @@ LIMO racer node  (Lookahead + Controller + Local Planner)
 """
 import math
 import os
+import sys
+import threading
 import time
 
 import numpy as np
@@ -158,6 +160,8 @@ class Racer(Node):
         self.lost_since = None
         self.last_reloc = -1e9
         self.oriented = False
+        self.ever_started = False
+        self.key_cmd = None        # set by the keyboard thread, handled in control()
         self.prev_i = None
         self.s_prog = 0.0
         self.lap_start = None
@@ -182,6 +186,8 @@ class Racer(Node):
         self.init_pub = self.create_publisher(PoseWithCovarianceStamped, '/initialpose', 1)
         self.build_gpath()
         self.create_timer(1.0, self.publish_gpath)
+        if sys.stdin is not None and sys.stdin.isatty():
+            threading.Thread(target=self.keyboard_loop, daemon=True).start()
         self.get_logger().info('racer [%s]: avoid=%s, v_max=%.2f, raceline %.2f m, waiting for /map and TF %s->%s'
                                % ('REAL' if REAL else 'SIM', self.avoid, self.v_max, self.ref.length,
                                   self.map_frame, self.base_frame))
@@ -199,14 +205,41 @@ class Racer(Node):
         self.get_logger().info('map received: %dx%d @ %.3f m' % (info.width, info.height, info.resolution))
 
     def on_start(self, msg):
-        if msg.data and not self.started:
+        self.set_running(bool(msg.data))
+
+    def set_running(self, run):
+        if run and not self.started:
+            # clean (re)start: forget recovery state from before the stop
+            self.mode = 'GLOBAL'
+            self.local_path = None
+            self.hint = None
+            self.reverse_until = 0.0
+            self.blocked_since = None
+            self.recover_since = None
+            self.lost_since = None
+            self.last_cmd_v = 0.0
+            if not self.ever_started:
+                self.ever_started = True
+                self.prev_i = None  # lap timer starts now
+                self.s_prog = 0.0
+                self.get_logger().info('GO! (lap timer started)')
+            else:
+                self.prev_i = None
+                self.get_logger().info('GO! (restart)')
             self.started = True
-            self.prev_i = None  # lap timer starts now
-            self.s_prog = 0.0
-            self.get_logger().info('GO! (lap timer started)')
-        elif not msg.data and self.started:
+        elif not run and self.started:
             self.started = False
-            self.get_logger().info('STOP received')
+            self.cmd_pub.publish(Twist())
+            self.get_logger().info('STOP')
+
+    def keyboard_loop(self):
+        """Enter = GO, s + Enter = STOP (instant, no extra ROS node to start up)."""
+        for line in sys.stdin:
+            c = line.strip().lower()
+            if c in ('', 'g', 'go'):
+                self.key_cmd = True
+            elif c in ('s', 'stop', 'q'):
+                self.key_cmd = False
 
     def on_odom(self, msg):
         # The Gazebo ackermann plugin reports twist in the WORLD frame (vx, vy), not the body frame.
@@ -263,6 +296,12 @@ class Racer(Node):
         self.status = why
 
     def control(self):
+        if self.key_cmd is not None:
+            run, self.key_cmd = self.key_cmd, None
+            if run and self.static_map is not None:
+                self.set_running(True)
+            elif not run:
+                self.set_running(False)
         if self.static_map is None:
             return self.stop('waiting for /map (map_server running?)')
         pose = self.lookup(self.map_frame, self.base_frame)
@@ -281,7 +320,7 @@ class Racer(Node):
                         self.get_logger().info('robot faces the other way -> raceline direction reversed')
             if pose is not None and not self.ready_logged:
                 self.ready_logged = True
-                self.get_logger().info('READY  ->  start with:  ros2 run limo_racing go')
+                self.get_logger().info('READY  ->  press ENTER here to GO   (s + ENTER = stop;  or: ros2 run limo_racing go)')
             self.cmd_pub.publish(Twist())
             self.status = 'READY' if pose is not None else 'waiting for localization'
             return

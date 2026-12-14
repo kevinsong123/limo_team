@@ -68,23 +68,40 @@ def compute_centerline(free, res, ox, oy, start_xy=(0.0, 0.0), start_yaw=0.0,
     yy, xx = np.mgrid[-r:r + 1, -r:r + 1]
     disk = (xx ** 2 + yy ** 2) <= r * r
     blocked_d = nd.binary_dilation(blocked, structure=disk)
-    lab, _ = nd.label(~blocked_d)
+    lab, nlab = nd.label(~blocked_d)
+
+    def loop_of(k):
+        """component k -> (filled, inner) if it is a closed loop around an island, else reason str"""
+        rg = lab == k
+        if rg[0].any() or rg[-1].any() or rg[:, 0].any() or rg[:, -1].any():
+            return 'Track corridor is not closed (leaks to map border). Increase --close-gap or clean the map image.'
+        fl = nd.binary_fill_holes(rg)
+        hl, hn = nd.label(fl & ~rg)
+        if hn == 0:
+            return 'Corridor has no inner island (not a loop).'
+        areas = nd.sum(fl & ~rg, hl, range(1, hn + 1)) * res * res
+        if not (areas > 0.5).any():
+            return 'Corridor has no inner island (not a loop).'
+        return fl, np.isin(hl, 1 + np.flatnonzero(areas > 0.5))  # ignore tiny noise holes
+
     si = int((start_xy[1] - oy) / res); sj = int((start_xy[0] - ox) / res)
+    si = min(max(si, 0), lab.shape[0] - 1); sj = min(max(sj, 0), lab.shape[1] - 1)
     if lab[si, sj] == 0:  # start too close to a wall after dilation: take nearest comp
         d, (ii, jj) = nd.distance_transform_edt(lab == 0, return_indices=True)
         si, sj = ii[si, sj], jj[si, sj]
-    ring = lab == lab[si, sj]
-    if ring[0].any() or ring[-1].any() or ring[:, 0].any() or ring[:, -1].any():
-        raise RuntimeError('Track corridor is not closed (leaks to map border). '
-                           'Increase --close-gap or clean the map image.')
-    # 2) centerline = zero level set of (dist to inner boundary - dist to outer boundary)
-    filled = nd.binary_fill_holes(ring)
-    holes = filled & ~ring
-    hl, hn = nd.label(holes)
-    if hn == 0:
-        raise RuntimeError('Corridor has no inner island (not a loop).')
-    areas = nd.sum(holes, hl, range(1, hn + 1)) * res * res
-    inner = np.isin(hl, 1 + np.flatnonzero(areas > 0.5))  # ignore tiny noise holes
+    res_k = loop_of(lab[si, sj])
+    if isinstance(res_k, str):
+        # start point is not on the track (exam map: start chosen later) -> largest loop in the map
+        sizes = nd.sum(np.ones_like(lab), lab, range(1, nlab + 1))
+        for k in 1 + np.argsort(sizes)[::-1]:
+            r2 = loop_of(k)
+            if not isinstance(r2, str):
+                print('start (%.2f, %.2f) is not on a loop -> using the largest loop in the map' % tuple(start_xy))
+                res_k = r2
+                break
+    if isinstance(res_k, str):
+        raise RuntimeError(res_k)
+    filled, inner = res_k
     ring = filled & ~inner
     d_in = nd.distance_transform_edt(~inner)
     d_out = nd.distance_transform_edt(filled)
