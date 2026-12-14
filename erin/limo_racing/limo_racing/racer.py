@@ -48,7 +48,7 @@ if REAL:
     # v_max 1.0 = LIMO top speed on straights; obstacles ahead slow it down (obs_slow_dist).
     D.update(v_max=1.0, a_lat_max=1.5, reverse_speed=0.15, reverse_time=1.5, wheelbase=0.20,
              rear_offset=0.10, v_tight=0.3, ld_min=0.3, ld_tight=0.3, max_steer=0.48, steer_gain=1.6,
-             bumper=0.07, wall_margin=0.22)  # front bumper sticks out 7 cm, same width as the car
+             bumper=0.07, wall_margin=0.28)  # front bumper sticks out 7 cm, same width as the car
 
 
 def yaw_of(q):
@@ -93,19 +93,20 @@ class Racer(Node):
         P('bumper', D['bumper'])   # 앞 범퍼 돌출 길이 [m] (차 폭과 같음): 충돌 판정 사각형을 앞으로만 늘림
         P('hard_margin', 0.02)     # 장애물과 이보다 가까우면 충돌로 판단 [m]
         P('wall_hard_margin', 0.03)  # 벽과 이보다 가까우면 충돌로 판단 [m]
-        P('want_clearance', 0.15)  # 장애물과 이만큼은 떨어지고 싶다 [m]
+        P('want_clearance', 0.08)  # 장애물과 이만큼은 떨어지고 싶다 [m]
         P('max_offset', 0.8)       # 레이싱 라인에서 최대 횡 오프셋 [m]
-        P('horizon', 3.5)          # 후보 경로 길이 [m] (길수록 장애물을 일찍 보고 일찍 피함)
+        P('horizon', 2.0)          # local path 길이 [m] (짧을수록 갑자기 나온 장애물에 빨리 반응)
+        P('offset_weight', 2.0)    # 레이싱 라인에서 벗어나는 것에 대한 비용 (클수록 작게 돌아 피함)
         P('offset_step', 0.1)      # 회피 후보 간격 [m] (0.1: 리모 CPU에서 계산 2.5배 빠름)
         P('v_tight', D['v_tight'])         # 좁은 틈 통과 속도 [m/s]
-        P('avoid_trigger_clearance', 0.25)  # global path가 장애물에 이만큼 가까워지면 AVOID [m] (클수록 일찍 피함)
+        P('avoid_trigger_clearance', 0.15)  # global path가 장애물에 이만큼 가까워지면 AVOID [m] (클수록 일찍 피함)
         P('wall_margin', D['wall_margin'])     # 지도 벽에서 이 거리 이내 LiDAR 점은 벽으로 간주 [m]
-        P('obstacle_memory', 1.2)  # 장애물 점 기억 시간 [s] (짧을수록 위치추정 흔들림에 덜 번짐)
+        P('obstacle_memory', 0.5)  # 장애물 점 기억 시간 [s] (짧을수록 움직이는 장애물의 잔상이 빨리 사라짐)
         P('debug_log', os.path.join(WS, 'racer_debug.jsonl'))        # 경로를 주면 플래너 상태를 JSON 줄로 기록 (문제 분석용)
         P('autostart', False)       # False: wait for `ros2 run limo_racing go` (/race_start)
         P('lost_offset', 1.5)      # raceline에서 이만큼 벗어나면 위치추정 이상으로 보고 LiDAR 보조 주행 [m]
         P('control_rate', 20.0)
-        P('plan_rate', 10.0)
+        P('plan_rate', 15.0)       # local path 재계산 빈도 [Hz]
         P('map_frame', 'map')
         P('base_frame', 'base_link')
         P('cmd_topic', '/cmd_vel')
@@ -142,7 +143,7 @@ class Racer(Node):
         self.fp_c = self.bumper / 2.0                            # footprint centre ahead of base_link
         self.fp_hw = g('car_half_width')
         self.laser_in_base = None
-        self.lp_kwargs = dict(trans_lengths=(0.6, 1.0, 1.5), half_length=self.fp_hl, half_width=g('car_half_width'), base_to_center=self.fp_c,
+        self.lp_kwargs = dict(w_offset=g('offset_weight'), trans_lengths=(0.5, 0.8, 1.2), rejoin_len=0.8, holds=(None, 0.3, 0.6), half_length=self.fp_hl, half_width=g('car_half_width'), base_to_center=self.fp_c,
                               hard_margin=g('hard_margin'), wall_margin=g('wall_hard_margin'),
                               want_clear=g('want_clearance'),
                               offsets=np.arange(-g('max_offset'), g('max_offset') + 1e-6, g('offset_step')),

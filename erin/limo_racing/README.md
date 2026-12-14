@@ -72,6 +72,16 @@ ros2 run limo_racing go         # T4 출발 / ros2 run limo_racing go stop
 ```
 팀 패키지(limo_racing_v0_16_2_pro)와 패키지 이름이 같으므로 같은 터미널에서 두 install을 함께 source하지 말 것.
 
+## v11: 짧은 local path (동적 장애물 대응)
+- horizon 3.5 -> 2.0 m, 회피 전환 길이 0.5/0.8/1.2 m, 복귀 0.8 m
+- plan_rate 10 -> 15 Hz, obstacle_memory 1.2 -> 0.5 s (움직이는 장애물 잔상 빨리 사라짐)
+- 계산 4.7 -> 3.1 ms (테스트 PC 기준), 0.5 m 앞 갑작스러운 장애물: 0.30 m 비켜가며 0.35 m/s 감속
+
+## v10: 덜 돌아가는 회피 + Wi-Fi 끈 뒤 안정
+- avoid_trigger_clearance 0.15, want_clearance 0.08, wall_margin 0.28, offset_weight 2.0 (새 파라미터)
+  -> 같은 장애물에서 옆으로 비켜가는 폭 0.50 m -> 0.40 m (장애물과 0.12 m 여유, 범퍼 포함)
+- exam.sh: ROS_LOCALHOST_ONLY=1 (Wi-Fi 끄기 전후로 통신 안 끊김), ros2 daemon 재시작
+
 ## v9: 부드럽고 빠른 회피
 - 회피 계산 2.5배 가볍게 (후보 간격 10 cm, 전환 길이 0.6/1.0/1.5 m) -> 리모 CPU에서 제어 끊김 감소
 - 일찍 피하기: horizon 3.5 m, avoid_trigger_clearance 0.25 m, wall_margin 0.22 m(벽 근처 장애물도 인식)

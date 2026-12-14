@@ -25,6 +25,8 @@ if [ -z "${LIMO_WS:-}" ]; then
 fi
 export LIMO_WS
 export ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-30}
+# exam: Wi-Fi is turned off -> talk only inside the robot (turning Wi-Fi off mid-run breaks DDS links)
+export ROS_LOCALHOST_ONLY=${ROS_LOCALHOST_ONLY:-1}
 # CycloneDDS only if this robot has it (WeGo LIMO Pro: not installed -> ROS default)
 if [ -z "${RMW_IMPLEMENTATION:-}" ] && ls /opt/ros/humble/lib/librmw_cyclonedds_cpp.so >/dev/null 2>&1; then
   export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
@@ -69,6 +71,7 @@ cleanup() {
   pkill -f -9 'limo_base|ydlidar|rf2o|amcl|map_server|lifecycle_manager|rviz2' 2>/dev/null
 }
 trap cleanup EXIT
+ros2 daemon stop >/dev/null 2>&1   # stale daemon from before Wi-Fi change
 
 if ros2 node list --no-daemon 2>/dev/null | grep -q limo_base; then
   echo "[WARN] an old limo_base was still running -> stopped it. Run exam.sh again."; exit 1
@@ -99,5 +102,6 @@ echo "##########################################################"
 echo "  RViz: 2D Pose Estimate (robot position + heading)"
 echo "  wait for READY below, then press ENTER at the start call"
 echo "  s + ENTER = stop,  ENTER = restart,  Ctrl+C = quit all"
+echo "  other terminals: export ROS_DOMAIN_ID=$ROS_DOMAIN_ID ROS_LOCALHOST_ONLY=$ROS_LOCALHOST_ONLY"
 echo "##########################################################"
 ros2 run limo_racing racer --ros-args -p v_max:=$VMAX "${EXTRA[@]}"
