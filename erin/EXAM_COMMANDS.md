@@ -21,7 +21,7 @@ colcon build --packages-select limo_racing --symlink-install
 
 ## ② 와이파이 끄기 → 리모컨 모드 확인
 
-> 규칙: 코드 다운로드 후 Wi-Fi 끄기 (Wi-Fi 사용 적발 시 즉시 탈락). 반드시 끈 다음에 ③ 실행.
+> 규칙: 코드 다운로드 후 Wi-Fi 끄기 (Wi-Fi 사용 적발 시 즉시 탈락) ③ 실행.
 
 ```bash
 export ROS_DOMAIN_ID=30
